@@ -132,9 +132,12 @@ def test_mcp_stdio_handshake() -> None:
     expected_tools = {
         "list_windows",
         "focus_window",
+        "background_mode",
         "capture",
         "get_ui_tree",
         "ocr",
+        "find_color",
+        "look",
         "click",
         "move",
         "scroll",

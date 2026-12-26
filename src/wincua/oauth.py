@@ -1,7 +1,8 @@
-"""Hardened in-memory OAuth 2.1 provider with high-entropy one-time pairing and lockout."""
+"""Hardened OAuth 2.1 provider with persistent logins, high-entropy one-time pairing and lockout."""
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import html
 import json
@@ -45,7 +46,7 @@ DEFAULT_GOOGLE_REDIRECT_HOSTS = frozenset(
 )
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ACCESS_TOKEN_TTL_S = 3600
-_REFRESH_TOKEN_TTL_S = 86400
+_REFRESH_TOKEN_TTL_S = 90 * 86400  # restarts on every refresh
 _AUTH_CODE_TTL_S = 60
 _PENDING_TTL_S = 180
 _MAX_PENDING = 10
@@ -66,6 +67,10 @@ class _PendingAuth:
     params: AuthorizationParams
     csrf_token: str
     expires_at: float
+
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -126,7 +131,7 @@ def _render_pair_page(
 
 
 class HardenedOAuthProvider:
-    """In-memory OAuth 2.1 AS provider with 256-bit pairing secret, TTL, and lockout."""
+    """OAuth 2.1 AS provider with 256-bit pairing secret, TTL, and lockout."""
 
     def __init__(
         self,
@@ -171,16 +176,17 @@ class HardenedOAuthProvider:
         self._paired_count = 0
 
         self._clients_path: Path | None = Path(clients_path) if clients_path is not None else None
+        self._tokens_path = self._clients_path.with_name("oauth_tokens.json") if self._clients_path else None
         self._clients: dict[str, OAuthClientInformationFull] = {}
         self._pending: dict[str, _PendingAuth] = {}
         self._auth_codes: dict[str, AuthorizationCode] = {}
+        # Tokens are only kept as SHA-256 digests, so neither memory nor disk holds a usable one.
         self._access_tokens: dict[str, AccessToken] = {}
         self._refresh_tokens: dict[str, RefreshToken] = {}
-        # Joint revocation links: access_token <-> refresh_token
         self._access_to_refresh: dict[str, str] = {}
-        self._refresh_to_access: dict[str, str] = {}
         with self._lock:
             self._load_clients_locked()
+            self._load_tokens_locked()
 
     def _load_clients_locked(self) -> None:
         if self._clients_path is None or not self._clients_path.exists():
@@ -211,17 +217,73 @@ class HardenedOAuthProvider:
     def _save_clients_locked(self) -> None:
         if self._clients_path is None:
             return
+        self._write_json(self._clients_path, [c.model_dump(mode="json") for c in self._clients.values()])
+
+    @staticmethod
+    def _write_json(path: Path, payload: Any) -> None:
         try:
-            self._clients_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(
-                [c.model_dump(mode="json") for c in self._clients.values()],
-                indent=2,
-            )
-            tmp = self._clients_path.with_suffix(".tmp")
-            tmp.write_text(payload, encoding="utf-8")
-            os.replace(tmp, self._clients_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
         except OSError as exc:
-            logger.warning("Failed to persist OAuth clients to %s: %s", self._clients_path, exc)
+            logger.warning("Failed to save %s: %s", path, exc)
+
+    def _load_tokens_locked(self) -> None:
+        if self._tokens_path is None or not self._tokens_path.exists():
+            return
+        try:
+            raw = json.loads(self._tokens_path.read_text(encoding="utf-8"))
+            refresh = {k: RefreshToken.model_validate(v) for k, v in raw["refresh"].items()}
+            access = {k: AccessToken.model_validate(v) for k, v in raw["access"].items()}
+            links = {str(k): str(v) for k, v in raw["links"].items()}
+        except Exception as exc:
+            logger.warning("Ignoring unreadable saved logins in %s: %s", self._tokens_path, exc)
+            return
+        self._refresh_tokens = refresh
+        self._access_tokens = {k: v for k, v in access.items() if links.get(k) in refresh}
+        self._access_to_refresh = {k: links[k] for k in self._access_tokens}
+        self._purge_expired_tokens_locked()
+        if self._refresh_tokens:
+            logger.info("Restored %d saved login(s).", len(self._refresh_tokens))
+
+    def _save_tokens_locked(self) -> None:
+        if self._tokens_path is None:
+            return
+        self._write_json(
+            self._tokens_path,
+            {
+                "refresh": {k: v.model_dump(mode="json") for k, v in self._refresh_tokens.items()},
+                "access": {k: v.model_dump(mode="json") for k, v in self._access_tokens.items()},
+                "links": self._access_to_refresh,
+            },
+        )
+
+    def _purge_expired_tokens_locked(self) -> None:
+        now = int(time.time())
+        for key in [k for k, v in self._refresh_tokens.items() if v.expires_at is not None and now >= v.expires_at]:
+            self._revoke_locked(key)
+        for key in [k for k, v in self._access_tokens.items() if v.expires_at is not None and now >= v.expires_at]:
+            del self._access_tokens[key]
+            self._access_to_refresh.pop(key, None)
+
+    @property
+    def has_login(self) -> bool:
+        with self._lock:
+            self._purge_expired_tokens_locked()
+            return bool(self._refresh_tokens)
+
+    def sign_out_all(self) -> int:
+        """Revoke every login; clients have to pair again."""
+        with self._lock:
+            count = len(self._refresh_tokens)
+            self._refresh_tokens.clear()
+            self._access_tokens.clear()
+            self._access_to_refresh.clear()
+            self._auth_codes.clear()
+            self._save_tokens_locked()
+            logger.info("Signed out %d login(s).", count)
+            return count
 
     def reopen_pairing(self, *, pair_ttl_s: float | None = None) -> str:
         """Unlock/reopen pairing with a fresh 256-bit secret without revoking active tokens."""
@@ -246,13 +308,9 @@ class HardenedOAuthProvider:
                 return "Locked"
             if self._pairing_open_locked():
                 return "Pairing open"
-            now = int(time.time())
-            active = sum(
-                1 for at in self._access_tokens.values()
-                if at.expires_at is None or now < at.expires_at
-            )
-            if active > 0:
-                return f"Paired ({active} active)"
+            self._purge_expired_tokens_locked()
+            if self._refresh_tokens:
+                return "Paired"
             return "Window closed"
 
     @property
@@ -302,43 +360,41 @@ class HardenedOAuthProvider:
         for k in expired:
             del self._pending[k]
 
-    def _revoke_pair_locked(self, token_str: str) -> None:
-        if token_str in self._access_tokens:
-            del self._access_tokens[token_str]
-            rt = self._access_to_refresh.pop(token_str, None)
-            if rt:
-                self._refresh_tokens.pop(rt, None)
-                self._refresh_to_access.pop(rt, None)
-        elif token_str in self._refresh_tokens:
-            del self._refresh_tokens[token_str]
-            at = self._refresh_to_access.pop(token_str, None)
-            if at:
-                self._access_tokens.pop(at, None)
-                self._access_to_refresh.pop(at, None)
+    def _revoke_locked(self, key: str) -> None:
+        """Revoke a whole login, given the digest of any of its tokens."""
+        refresh_key = self._access_to_refresh.get(key, key)
+        self._refresh_tokens.pop(refresh_key, None)
+        for access_key in [k for k, v in self._access_to_refresh.items() if v == refresh_key]:
+            self._access_to_refresh.pop(access_key, None)
+            self._access_tokens.pop(access_key, None)
 
     def _issue_tokens_locked(
-        self, client_id: str, scopes: list[str], resource: str | None
+        self, client_id: str, scopes: list[str], resource: str | None, *, refresh_token: str | None = None
     ) -> OAuthToken:
+        """Issue an access token, with a new refresh token unless an existing one is being extended."""
+        self._purge_expired_tokens_locked()
         now_i = int(time.time())
         at_str = secrets.token_urlsafe(32)
-        rt_str = secrets.token_urlsafe(32)
+        rt_str = refresh_token or secrets.token_urlsafe(32)
+        at_key, rt_key = _digest(at_str), _digest(rt_str)
         bound_resource = resource or self.resource_url_str
-        self._access_tokens[at_str] = AccessToken(
-            token=at_str,
+        self._access_tokens[at_key] = AccessToken(
+            token="",
             client_id=client_id,
             scopes=scopes,
             expires_at=now_i + _ACCESS_TOKEN_TTL_S,
             resource=bound_resource,
         )
-        self._refresh_tokens[rt_str] = RefreshToken(
-            token=rt_str,
+        existing = self._refresh_tokens.get(rt_key)
+        self._refresh_tokens[rt_key] = RefreshToken(
+            token="",
             client_id=client_id,
-            scopes=scopes,
+            scopes=existing.scopes if existing else scopes,
             expires_at=now_i + _REFRESH_TOKEN_TTL_S,
             resource=bound_resource,
         )
-        self._access_to_refresh[at_str] = rt_str
-        self._refresh_to_access[rt_str] = at_str
+        self._access_to_refresh[at_key] = rt_key
+        self._save_tokens_locked()
         return OAuthToken(
             access_token=at_str,
             token_type="Bearer",
@@ -346,6 +402,9 @@ class HardenedOAuthProvider:
             scope=" ".join(scopes) if scopes else None,
             refresh_token=rt_str,
         )
+
+    def _last_login_locked(self, client_id: str) -> int:
+        return max((t.expires_at or 0 for t in self._refresh_tokens.values() if t.client_id == client_id), default=0)
 
     # --- OAuthAuthorizationServerProvider methods ---
 
@@ -361,9 +420,13 @@ class HardenedOAuthProvider:
                     error_description="Pairing window is closed or locked",
                 )
             if len(self._clients) >= self.max_registrations and client_info.client_id not in self._clients:
-                oldest = next(iter(self._clients))
+                # Unused registrations go first, so pairing again never drops a login still in use.
+                oldest = min(self._clients, key=self._last_login_locked)
                 del self._clients[oldest]
-                logger.info("Evicted oldest OAuth client %s to stay within max_registrations=%d.", oldest, self.max_registrations)
+                for key in [k for k, v in self._refresh_tokens.items() if v.client_id == oldest]:
+                    self._revoke_locked(key)
+                self._save_tokens_locked()
+                logger.info("Evicted OAuth client %s to stay within max_registrations=%d.", oldest, self.max_registrations)
             for uri in client_info.redirect_uris or []:
                 try:
                     self._validate_redirect_uri(str(uri))
@@ -391,7 +454,7 @@ class HardenedOAuthProvider:
         with self._lock:
             if not self._pairing_open_locked():
                 logger.warning(
-                    "Rejected /authorize: pairing window is closed or locked (restart wincua to re-pair)."
+                    "Rejected /authorize: pairing window is closed or locked (choose New Pairing Secret in the tray, or restart wincua)."
                 )
                 raise AuthorizeError(
                     error="access_denied",
@@ -454,13 +517,12 @@ class HardenedOAuthProvider:
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> RefreshToken | None:
         with self._lock:
-            rt = self._refresh_tokens.get(refresh_token)
+            self._purge_expired_tokens_locked()
+            rt = self._refresh_tokens.get(_digest(refresh_token))
             if rt is None or rt.client_id != client.client_id:
+                logger.warning("Refresh rejected for client=%s: unknown, expired or revoked token.", client.client_id)
                 return None
-            if rt.expires_at is not None and int(time.time()) >= rt.expires_at:
-                self._revoke_pair_locked(refresh_token)
-                return None
-            return rt
+            return rt.model_copy(update={"token": refresh_token})
 
     async def exchange_refresh_token(
         self,
@@ -469,16 +531,20 @@ class HardenedOAuthProvider:
         scopes: list[str],
     ) -> OAuthToken:
         with self._lock:
-            stored = self._refresh_tokens.get(refresh_token.token)
+            stored = self._refresh_tokens.get(_digest(refresh_token.token))
             if stored is None or stored.client_id != client.client_id:
                 raise TokenError(error="invalid_grant", error_description="Invalid refresh token")
-            # Rotate both access and refresh tokens atomically.
-            self._revoke_pair_locked(refresh_token.token)
-            granted = scopes if scopes else stored.scopes
+            # Google asks for the same refresh token back with a later expiry: with rotation, a lost reply
+            # or two refreshes at once unlinks the account. Clients without a secret still rotate (OAuth 2.1).
+            keep = bool(client.client_secret)
+            if not keep:
+                self._revoke_locked(_digest(refresh_token.token))
+            logger.info("Refreshed login for client=%s.", client.client_id)
             return self._issue_tokens_locked(
                 client_id=stored.client_id,
-                scopes=granted,
+                scopes=scopes if scopes else stored.scopes,
                 resource=stored.resource,
+                refresh_token=refresh_token.token if keep else None,
             )
 
     async def load_access_token(self, token: str) -> AccessToken | None:
@@ -490,20 +556,15 @@ class HardenedOAuthProvider:
                 resource=self.resource_url_str,
             )
         with self._lock:
-            at = self._access_tokens.get(token)
-            if at is None:
+            at = self._access_tokens.get(_digest(token))
+            if at is None or (at.expires_at is not None and int(time.time()) >= at.expires_at):
                 return None
-            if at.expires_at is not None and int(time.time()) >= at.expires_at:
-                self._access_tokens.pop(token, None)
-                rt = self._access_to_refresh.pop(token, None)
-                if rt:
-                    self._refresh_to_access.pop(rt, None)
-                return None
-            return at
+            return at.model_copy(update={"token": token})
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         with self._lock:
-            self._revoke_pair_locked(token.token)
+            self._revoke_locked(_digest(token.token))
+            self._save_tokens_locked()
 
     async def exchange_identity_assertion(
         self,

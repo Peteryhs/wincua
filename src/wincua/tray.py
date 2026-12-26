@@ -9,16 +9,20 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Any
 
+from .capture import prune_in_background
 from .http_server import build_oauth_http_app, default_clients_path
-from .win32 import ensure_dpi_awareness, set_clipboard_text
+from .win32 import _get_process_path, ensure_dpi_awareness, is_process_running, set_clipboard_text
 
 logger = logging.getLogger("wincua.tray")
 
@@ -66,6 +70,7 @@ IDM_COPY_URL = 102
 IDM_NEW_SECRET = 103
 IDM_TOGGLE_SERVER = 104
 IDM_QUIT = 105
+IDM_SIGN_OUT = 106
 
 # Win32 DLL bindings
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -200,6 +205,10 @@ user32.DispatchMessageW.argtypes = [ctypes.POINTER(MSG)]
 user32.DispatchMessageW.restype = LRESULT
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.PostQuitMessage.argtypes = [ctypes.c_int]
 user32.PostQuitMessage.restype = None
 user32.CreatePopupMenu.argtypes = []
@@ -317,49 +326,81 @@ def _create_circle_icon(r: int, g: int, b: int, size: int = 32) -> wintypes.HICO
         gdi32.DeleteObject(hbm_mask)
 
 
-def detect_tailscale_url() -> str | None:
-    """Return https://<Self.DNSName> from tailscale status --json, or None if unavailable."""
-    try:
-        res = subprocess.run(
-            ["tailscale", "status", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        if res.returncode != 0:
+def _tailscale_exe() -> str:
+    installed = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale" / "tailscale.exe"
+    return shutil.which("tailscale") or str(installed)
+
+
+def detect_tailscale_url(wait_s: float = 0.0) -> str | None:
+    """Return https://<Self.DNSName> once Tailscale is connected, or None if it isn't within wait_s."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            res = subprocess.run(
+                [_tailscale_exe(), "status", "--json"],
+                capture_output=True,
+                encoding="utf-8",
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            data = json.loads(res.stdout) if res.returncode == 0 else {}
+            dns = str((data.get("Self") or {}).get("DNSName") or "").strip().rstrip(".")
+            if dns and data.get("BackendState") == "Running":
+                return f"https://{dns}"
+        except Exception as exc:
+            logger.warning("Failed to detect Tailscale URL: %s", exc)
+        if time.monotonic() >= deadline:
             return None
-        data = json.loads(res.stdout)
-        dns = str(data.get("Self", {}).get("DNSName") or "").strip().rstrip(".")
-        return f"https://{dns}" if dns else None
-    except Exception as exc:
-        logger.warning("Failed to detect Tailscale URL: %s", exc)
-        return None
+        time.sleep(2.0)
 
 
-def start_tailscale_funnel(port: int) -> tuple[bool, str]:
-    """Start Tailscale Funnel in background for the given local port."""
+_APPROVAL_URL = re.compile(r"https://login\.tailscale\.com/\S+")
+
+
+def start_tailscale_funnel(port: int, timeout_s: float = 15.0) -> tuple[bool, str, subprocess.Popen[str] | None]:
+    """Start Tailscale Funnel in background for the given local port.
+
+    Until Funnel is approved for the tailnet, the command prints a link and waits. The link is opened
+    and the still-running command returned: it turns Funnel on by itself once approved.
+    """
+    lines: list[str] = []
     try:
-        res = subprocess.run(
-            ["tailscale", "funnel", "--bg", str(port)],
-            capture_output=True,
-            text=True,
-            timeout=15,
+        proc = subprocess.Popen(
+            [_tailscale_exe(), "funnel", "--bg", str(port)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
             creationflags=CREATE_NO_WINDOW,
         )
-        output = (res.stdout or res.stderr or "").strip()
-        if res.returncode == 0:
-            return True, output
-        return False, output or f"exit code {res.returncode}"
-    except Exception as exc:
-        return False, str(exc)
+    except OSError as exc:
+        return False, str(exc), None
+    reader = threading.Thread(target=lambda: lines.extend(iter(proc.stdout.readline, "")), daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout_s
+    while True:
+        done = proc.poll() is not None
+        if done:
+            reader.join(timeout=2.0)
+        output = "".join(lines).strip()
+        link = _APPROVAL_URL.search(output)
+        if link:
+            webbrowser.open(link.group())
+            return False, "Approve Funnel on the Tailscale page that just opened.", None if done else proc
+        if done:
+            return proc.returncode == 0, output or f"exit code {proc.returncode}", None
+        if time.monotonic() >= deadline:
+            proc.kill()
+            return False, output or "Tailscale did not respond", None
+        time.sleep(0.05)
 
 
 def stop_tailscale_funnel() -> None:
     """Reset Tailscale Funnel rules."""
     try:
         res = subprocess.run(
-            ["tailscale", "funnel", "reset"],
+            [_tailscale_exe(), "funnel", "reset"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -377,7 +418,7 @@ class _ServerController:
     def __init__(
         self,
         *,
-        public_url: str,
+        public_url: str | None,
         host: str = "127.0.0.1",
         port: int = 8765,
         path: str = "/mcp",
@@ -387,7 +428,9 @@ class _ServerController:
         manage_funnel: bool = True,
         clients_path: Path | None = None,
     ) -> None:
-        self.public_url = public_url.rstrip("/")
+        # Without a fixed address, each start asks Tailscale for the current one.
+        self._detect_url = public_url is None
+        self.public_url = (public_url or f"http://{host}:{port}").rstrip("/")
         self.host = host
         self.port = port
         self.path = path
@@ -402,6 +445,7 @@ class _ServerController:
         self._thread: threading.Thread | None = None
         self._provider: Any = None
         self._funnel_started = False
+        self._funnel_pending: subprocess.Popen[str] | None = None
 
     @property
     def mcp_url(self) -> str:
@@ -432,6 +476,12 @@ class _ServerController:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return True, "Already running"
+
+            if self._detect_url:
+                url = detect_tailscale_url()
+                if url is None:
+                    return False, "Tailscale isn't connected. Open it and sign in, then choose Start Server & Funnel here."
+                self.public_url = url
 
             app, provider = build_oauth_http_app(
                 mcp,
@@ -485,12 +535,13 @@ class _ServerController:
             return False, err_msg
 
         if self.manage_funnel:
-            ok, msg = start_tailscale_funnel(self.port)
+            ok, msg, pending = start_tailscale_funnel(self.port)
             with self._lock:
-                self._funnel_started = ok
+                self._funnel_started = ok or pending is not None
+                self._funnel_pending = pending
             if not ok:
-                logger.warning("Tailscale Funnel failed to start: %s", msg)
-                return True, f"Server started locally, but Funnel failed: {msg}"
+                logger.warning("Tailscale Funnel is not on yet: %s", msg)
+                return True, msg if "Approve" in msg else f"Server started locally, but Funnel failed: {msg}"
         logger.info("wincua server started on %s:%d (%s)", self.host, self.port, self.mcp_url)
         return True, "Running"
 
@@ -503,7 +554,11 @@ class _ServerController:
             self._thread = None
             self._provider = None
             self._funnel_started = False
+            pending = self._funnel_pending
+            self._funnel_pending = None
 
+        if pending is not None and pending.poll() is None:
+            pending.kill()
         if server is not None:
             server.should_exit = True
         if thread is not None and thread.is_alive():
@@ -588,6 +643,12 @@ class _TrayApp:
                 IDM_NEW_SECRET,
                 f"New Pairing Secret ({ttl_min} min)",
             )
+            user32.AppendMenuW(
+                menu,
+                MF_STRING | (0 if running and prov is not None and prov.has_login else MF_GRAYED),
+                IDM_SIGN_OUT,
+                "Sign Out Gemini",
+            )
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             toggle_label = "Stop Server && Funnel" if running else "Start Server && Funnel"
             user32.AppendMenuW(menu, MF_STRING, IDM_TOGGLE_SERVER, toggle_label)
@@ -636,21 +697,28 @@ class _TrayApp:
         elif cmd == IDM_NEW_SECRET:
             secret = self._controller.reopen_pairing()
             self._copy_secret(secret, header="New pairing secret ready")
+        elif cmd == IDM_SIGN_OUT:
+            prov = self._controller.provider
+            if prov is not None:
+                prov.sign_out_all()
+                self._update_tray(title="wincua", info="Signed out. Gemini has to pair again.", flags=NIIF_INFO)
         elif cmd == IDM_TOGGLE_SERVER:
             if self._controller.is_running:
                 self._controller.stop()
-                self._update_tray(title="wincua stopped", info="Server and Funnel stopped; tokens revoked.", flags=NIIF_INFO)
+                self._update_tray(title="wincua stopped", info="Server and Funnel stopped. Gemini stays paired for next time.", flags=NIIF_INFO)
             else:
                 ok, msg = self._controller.start()
                 if ok:
                     prov = self._controller.provider
                     secret = prov.pairing_secret if prov is not None else None
-                    if secret:
+                    if secret and not prov.has_login:
                         try:
                             set_clipboard_text(secret)
                         except Exception:
                             pass
-                    note = "Running; pairing secret copied." if msg == "Running" else msg
+                    paired = prov is not None and prov.has_login
+                    ready = "Running; Gemini is still paired." if paired else "Running; pairing secret copied."
+                    note = ready if msg == "Running" else msg
                     self._update_tray(title="wincua started", info=note, flags=NIIF_INFO if msg == "Running" else NIIF_WARNING)
                 else:
                     self._update_tray(title="wincua failed to start", info=msg, flags=NIIF_ERROR)
@@ -677,9 +745,14 @@ class _TrayApp:
     def _shutdown(self) -> None:
         self._controller.stop()
         try:
+            from .capture import delete_session_captures
             from .server import _overlay
+            from .wake.client import set_pace_check, set_presenter
 
+            delete_session_captures()
             _overlay.close()
+            set_presenter(None)
+            set_pace_check(None)
         except Exception:
             pass
         if self._hwnd:
@@ -727,13 +800,15 @@ class _TrayApp:
             ok, msg = self._controller.start()
             if ok:
                 prov = self._controller.provider
-                if prov is not None and prov.pairing_secret:
+                if prov is not None and prov.pairing_secret and not prov.has_login:
                     try:
                         set_clipboard_text(prov.pairing_secret)
                     except Exception:
                         pass
+                paired = prov is not None and prov.has_login
                 info = (
-                    f"Ready at {self._controller.mcp_url} — pairing secret copied."
+                    f"Ready at {self._controller.mcp_url} — "
+                    + ("Gemini is still paired." if paired else "pairing secret copied.")
                     if msg == "Running"
                     else msg
                 )
@@ -758,6 +833,77 @@ class _TrayApp:
             self._icons.clear()
 
 
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+kernel32.Process32FirstW.restype = wintypes.BOOL
+kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+kernel32.Process32NextW.restype = wintypes.BOOL
+
+
+def _process_parents() -> dict[int, int]:
+    """Map every process id to its parent's."""
+    parents: dict[int, int] = {}
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    entry = PROCESSENTRY32W(dwSize=ctypes.sizeof(PROCESSENTRY32W))
+    try:
+        found = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while found:
+            parents[entry.th32ProcessID] = entry.th32ParentProcessID
+            found = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return parents
+
+
+def close_running_tray(timeout_s: float = 20.0) -> None:
+    """Quit any tray running from this same Python folder, so an installer can replace its files."""
+    here = Path(sys.executable).parent
+    closing: set[int] = set()
+    hwnd = None
+    while hwnd := user32.FindWindowExW(None, hwnd, _CLASS_NAME, None):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if Path(_get_process_path(pid.value)).parent == here:
+            closing.add(pid.value)
+            user32.PostMessageW(hwnd, WM_COMMAND, IDM_QUIT, 0)
+
+    # Its overlay helpers finish slightly later and hold the same files open.
+    parents = _process_parents()
+    grew = bool(closing)
+    while grew:
+        helpers = {pid for pid, parent in parents.items() if parent in closing} - closing
+        closing |= helpers
+        grew = bool(helpers)
+    deadline = time.monotonic() + timeout_s
+    while any(is_process_running(pid) and Path(_get_process_path(pid)).parent == here for pid in closing):
+        if time.monotonic() >= deadline:
+            logger.warning("wincua did not close within %.0f seconds.", timeout_s)
+            return
+        time.sleep(0.1)
+
+
+def forget_logins() -> None:
+    clients = default_clients_path()
+    for path in (clients, clients.with_name("oauth_tokens.json")):
+        path.unlink(missing_ok=True)
+
+
 def _ensure_stdio_streams() -> None:
     """Guard against pythonw.exe leaving sys.stdout/sys.stderr as None."""
     if sys.stdout is None:
@@ -778,9 +924,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-pair-attempts", type=int, default=5)
     parser.add_argument("--allow-redirect-host", action="append", default=None)
     parser.add_argument("--no-funnel", action="store_true")
+    parser.add_argument("--wait-tailscale", type=float, default=0.0, help="seconds to wait for Tailscale at sign-in")
+    parser.add_argument("--quit", action="store_true", help="close the running tray app and exit")
+    parser.add_argument("--forget-logins", action="store_true", help="delete saved Gemini logins and exit")
     ns = parser.parse_args(argv)
 
+    if ns.quit or ns.forget_logins:
+        if ns.quit:
+            close_running_tray()
+        if ns.forget_logins:
+            forget_logins()
+        return
+
     ensure_dpi_awareness()
+    prune_in_background()
     mutex = kernel32.CreateMutexW(None, False, _MUTEX_NAME)
     if mutex and ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         kernel32.CloseHandle(mutex)
@@ -788,10 +945,11 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     try:
-        public_url = (ns.public_url or "").strip() or detect_tailscale_url()
-        if not public_url:
-            public_url = f"http://{ns.host}:{ns.port}"
-            logger.warning("Tailscale URL not detected; falling back to %s", public_url)
+        public_url = (ns.public_url or "").strip() or None
+        if public_url is None and ns.no_funnel:
+            public_url = detect_tailscale_url() or f"http://{ns.host}:{ns.port}"
+        elif public_url is None and ns.wait_tailscale > 0:
+            detect_tailscale_url(ns.wait_tailscale)
 
         controller = _ServerController(
             public_url=public_url,

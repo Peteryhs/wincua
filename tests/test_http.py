@@ -87,9 +87,12 @@ def test_streamable_http_auth_client_and_mcp_flow() -> None:
         assert tool_names == {
             "list_windows",
             "focus_window",
+            "background_mode",
             "capture",
             "get_ui_tree",
             "ocr",
+            "find_color",
+            "look",
             "click",
             "move",
             "scroll",

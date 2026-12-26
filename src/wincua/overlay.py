@@ -1,4 +1,4 @@
-"""Click-through, capture-excluded Win32 layered-window blue border overlay."""
+"""Click-through overlay windows: Wake's lifecycle, the classic blue border, and annotations."""
 
 from __future__ import annotations
 
@@ -16,8 +16,14 @@ from typing import Any
 import mss
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-from .annotations import render_annotations_rgba
-from .win32 import ensure_dpi_awareness, get_virtual_screen_rect
+from .annotations import bounds_of, render_annotations_rgba, shifted
+from .win32 import (
+    Rect,
+    ensure_dpi_awareness,
+    get_virtual_screen_rect,
+    get_window_rect,
+    is_window_covered,
+)
 
 logger = logging.getLogger("wincua.overlay")
 
@@ -54,14 +60,20 @@ WM_OVERLAY_SYNC = WM_APP + 1
 WM_OVERLAY_QUIT = WM_APP + 2
 WM_OVERLAY_HIDE_NOW = WM_APP + 3
 WM_OVERLAY_ANNOT_SYNC = WM_APP + 4
+WM_OVERLAY_FALLBACK = WM_APP + 5
+WM_OVERLAY_BG_SYNC = WM_APP + 6
 TIMER_ANIM = 1
 TIMER_IDLE = 2
 TIMER_CURSOR = 3
+TIMER_BG_IDLE = 4
+TIMER_FOLLOW = 5
 
 # Low-level keyboard hook (physical Escape kill switch)
 WH_KEYBOARD_LL = 13
 WH_MOUSE_LL = 14
 VK_ESCAPE = 0x1B
+VK_CONTROL = 0x11
+VK_MENU = 0x12
 LLKHF_INJECTED = 0x00000010
 LLKHF_LOWER_IL_INJECTED = 0x00000002
 WM_MOUSEMOVE = 0x0200
@@ -77,8 +89,13 @@ _FADE_IN_MS = 150
 _FADE_OUT_MS = 350
 _FRAME_MS = 16
 _CURSOR_GLOW_SIZE = 96
+# Annotations follow their window: checked now and then, and every frame while it is being moved.
+_FOLLOW_MS = 120
+_FOLLOW_MOVING_S = 0.4
 # Border gradient strength while idle with annotations on screen (bright default is 210).
 _DIM_MAX_ALPHA = 80
+# Ctrl+Alt+Esc can land while the agent is thinking, so it holds until its next call sees it.
+_BACKGROUND_ABORT_S = 300.0
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -216,6 +233,8 @@ user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
 user32.UnhookWindowsHookEx.restype = wintypes.BOOL
 user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
 user32.CallNextHookEx.restype = LRESULT
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
 user32.SetWindowPos.argtypes = [
@@ -619,6 +638,61 @@ def _get_monitor_rects() -> list[tuple[int, int, int, int]]:
     return [(vr.x, vr.y, vr.width, vr.height)]
 
 
+def _create_dib(mem_dc: int, width: int, height: int) -> tuple[int, int]:
+    """Create a top-down 32-bit bitmap; returns its handle and the address of its pixels."""
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = width
+    bmi.bmiHeader.biHeight = -height
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = BI_RGB
+    bits = ctypes.c_void_p()
+    hbmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0)
+    if not hbmp or not bits.value:
+        raise OSError(ctypes.get_last_error(), "CreateDIBSection failed")
+    return int(hbmp), int(bits.value)
+
+
+def _track_window(annot: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+    """Match an annotation to where its window is now.
+
+    Returns it (the same object if nothing changed, None if the window is gone) and whether it moved.
+    """
+    hwnd = annot.get("_hwnd")
+    if hwnd is None:
+        return annot, False
+    if not user32.IsWindow(hwnd):
+        return (None, False) if "_origin" in annot else (annot, False)
+    if user32.IsIconic(hwnd):
+        return (annot if annot.get("_hidden") else {**annot, "_hidden": True}), False
+    try:
+        window = get_window_rect(hwnd)
+    except (OSError, ValueError):
+        return annot, False
+    origin = (window.x, window.y)
+    out, moved = annot, False
+    if "_origin" not in annot:
+        out = {**annot, "_origin": origin}
+    elif annot["_origin"] != origin:
+        dx, dy = origin[0] - annot["_origin"][0], origin[1] - annot["_origin"][1]
+        out, moved = {**shifted(annot, dx, dy), "_origin": origin}, True
+    hidden = _is_covered(hwnd, window, out)
+    if hidden != bool(out.get("_hidden")):
+        out = {**out, "_hidden": hidden}
+    return out, moved
+
+
+def _is_covered(hwnd: int, window: Rect, annot: dict[str, Any]) -> bool:
+    target = (annot.get("_target") or {}).get("rect")
+    if not target:
+        return False
+    x0, y0 = max(window.x, target["x"]), max(window.y, target["y"])
+    x1 = min(window.right, target["x"] + max(1, target["width"]))
+    y1 = min(window.bottom, target["y"] + max(1, target["height"]))
+    return x1 > x0 and y1 > y0 and is_window_covered(hwnd, Rect(x0, y0, x1 - x0, y1 - y0))
+
+
 class OverlayController:
     """Thread-safe controller managing click-through border glow windows and Escape kill switch."""
 
@@ -630,6 +704,8 @@ class OverlayController:
         abort_reset_s: float = 10.0,
         annot_in_capture: bool = True,
         cursor_hide: bool = True,
+        ui_mode: str | None = None,
+        wake_client: Any = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.idle_timeout_s = max(0.05, float(idle_timeout_s))
@@ -637,6 +713,15 @@ class OverlayController:
         self.abort_reset_s = max(0.1, float(abort_reset_s))
         self._annot_in_capture = bool(annot_in_capture)
         self._cursor_hide = bool(cursor_hide)
+        if ui_mode is None:
+            ui_mode = os.environ.get("WINCUA_UI", "wake")
+        mode = str(ui_mode or "wake").strip().lower()
+        self._ui_mode = "classic" if mode == "classic" else "wake"
+        self._wake_client = wake_client
+        self._wake_owns_client = False
+        self._wake_failed = False
+        self._bg_active_count = 0
+        self._wake_bg_held = False
         self._lock = threading.Lock()
         self._active_count = 0
         self._closed = False
@@ -666,7 +751,68 @@ class OverlayController:
         self._annot_surfaces: list[_MonitorSurface] = []
         self._annot_visible = False
         self._next_annot_id = 1
+        self._following_fast_until = 0.0
+        if self._ui_mode == "wake" and self.enabled:
+            self._init_wake_client()
         atexit.register(self.close)
+
+    def _init_wake_client(self) -> None:
+        if self._wake_client is None:
+            from .wake.client import WakeClient
+
+            self._wake_client = WakeClient(
+                on_stop=lambda: self.trigger_abort(hold_s=_BACKGROUND_ABORT_S),
+                on_failed=self._on_wake_failed,
+                register_atexit=False,
+            )
+            self._wake_owns_client = True
+        else:
+            if getattr(self._wake_client, "on_stop", None) is None:
+                self._wake_client.on_stop = lambda: self.trigger_abort(hold_s=_BACKGROUND_ABORT_S)
+            if getattr(self._wake_client, "on_failed", None) is None:
+                self._wake_client.on_failed = self._on_wake_failed
+
+    def _use_wake(self) -> bool:
+        return self.enabled and self._ui_mode == "wake" and not self._wake_failed and self._wake_client is not None
+
+    def _wake_send(self, event_type: str, **fields: Any) -> None:
+        client = self._wake_client
+        if client is None or self._wake_failed or not self.enabled:
+            return
+        try:
+            client.send(event_type, **fields)
+        except Exception:
+            pass
+
+    def _on_wake_failed(self) -> None:
+        with self._lock:
+            if self._wake_failed or self._closed:
+                return
+            self._wake_failed = True
+            self._ui_mode = "classic"
+            hwnd = self._ctrl_hwnd
+        if hwnd:
+            user32.PostMessageW(hwnd, WM_OVERLAY_FALLBACK, 0, 0)
+
+    def is_wake_active(self) -> bool:
+        if not self._use_wake():
+            return False
+        return bool(getattr(self._wake_client, "ready", False))
+
+    def install_wake_hooks(self) -> None:
+        """Install the module-level Wake event sink pointing at this controller."""
+        from .wake.client import set_pace_check, set_presenter
+
+        if self._use_wake():
+            set_presenter(self._present_event)
+            set_pace_check(self.is_wake_active)
+        else:
+            set_presenter(None)
+            set_pace_check(None)
+
+    def _present_event(self, event_type: str, **fields: Any) -> None:
+        if self._use_wake():
+            self._wake_send(event_type, **fields)
 
     @classmethod
     def from_env(cls) -> OverlayController:
@@ -688,6 +834,8 @@ class OverlayController:
         annot_in_capture = raw_annot_cap not in ("0", "false", "off", "no")
         raw_cursor_hide = os.environ.get("WINCUA_CURSOR_HIDE", "1").strip().lower()
         cursor_hide = raw_cursor_hide not in ("0", "false", "off", "no")
+        raw_ui = os.environ.get("WINCUA_UI", "wake").strip().lower()
+        ui_mode = "classic" if raw_ui == "classic" else "wake"
         return cls(
             enabled=enabled,
             idle_timeout_s=idle_s,
@@ -695,6 +843,7 @@ class OverlayController:
             abort_reset_s=abort_reset_s,
             annot_in_capture=annot_in_capture,
             cursor_hide=cursor_hide,
+            ui_mode=ui_mode,
         )
 
     @property
@@ -736,14 +885,18 @@ class OverlayController:
         with self._lock:
             self._aborted_until = 0.0
 
-    def trigger_abort(self) -> None:
+    def trigger_abort(self, hold_s: float | None = None) -> None:
         """Latch abort state, cancel in-flight cancellable ops, and hide overlay immediately."""
         with self._lock:
-            self._aborted_until = time.monotonic() + self.abort_reset_s
+            self._aborted_until = time.monotonic() + (hold_s or self.abort_reset_s)
             events = list(self._cancel_events)
             hwnd = self._ctrl_hwnd
+            use_wake = self._use_wake()
+            self._wake_bg_held = False
         for ev in events:
             ev.set()
+        if use_wake:
+            self._wake_send("stop")
         if hwnd:
             user32.PostMessageW(hwnd, WM_OVERLAY_HIDE_NOW, 0, 0)
 
@@ -753,29 +906,59 @@ class OverlayController:
             if time.monotonic() < self._aborted_until:
                 self._aborted_until = time.monotonic() + self.abort_reset_s
                 raise RuntimeError(
-                    "user_aborted: User pressed Escape to end computer control. "
+                    "user_aborted: User pressed Escape (or Ctrl+Alt+Esc) to end computer control. "
                     "STOP all GUI actions immediately, do not retry, and report to the user."
                 )
 
     def add_annotation(self, annot: dict[str, Any]) -> dict[str, Any]:
-        """Append an annotation (any thread) and repaint the annotation overlay."""
+        return self.add_annotations([annot])[0]
+
+    def add_annotations(self, annots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Put annotations on screen (any thread) and return them with their ids."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("overlay controller is closed")
-            stored = dict(annot)
-            stored["id"] = self._next_annot_id
-            self._next_annot_id += 1
-            self._annotations.append(stored)
-            idx = len(self._annotations) - 1
+            stored = []
+            for annot in annots:
+                stored.append(_track_window({**annot, "id": self._next_annot_id})[0])
+                self._next_annot_id += 1
+            self._annotations.extend(stored)
+        ids = {a["id"] for a in stored}
         if not self._ensure_started():
             with self._lock:
-                if idx < len(self._annotations) and self._annotations[idx] is stored:
-                    self._annotations.pop(idx)
+                self._annotations = [a for a in self._annotations if a["id"] not in ids]
             raise RuntimeError("annotation overlay unavailable (controller failed to start)")
-        hwnd = self._ctrl_hwnd
-        if hwnd:
-            user32.PostMessageW(hwnd, WM_OVERLAY_ANNOT_SYNC, 0, 0)
+        self._annotations_changed(stored)
+        return [dict(a) for a in stored]
+
+    def replace_annotation(self, annot_id: int, annot: dict[str, Any]) -> dict[str, Any]:
+        """Change an annotation in place, keeping its id."""
+        stored = _track_window({**annot, "id": annot_id})[0]
+        with self._lock:
+            self._annotations = [stored if a["id"] == annot_id else a for a in self._annotations]
+        self._annotations_changed([stored])
         return dict(stored)
+
+    def _annotations_changed(self, fresh: list[dict[str, Any]]) -> None:
+        if self._ctrl_hwnd:
+            user32.PostMessageW(self._ctrl_hwnd, WM_OVERLAY_ANNOT_SYNC, 0, 0)
+        if not self._use_wake():
+            return
+        for annot in fresh:
+            rect = annot.get("rect") or annot.get("label_rect")
+            if rect and not annot.get("_hidden"):
+                self._wake_send(
+                    "mark",
+                    rect=[float(rect[k]) for k in ("x", "y", "width", "height")],
+                    color=[round(c / 255.0, 3) for c in annot["color"][:3]],
+                )
+
+    def label_rects(self) -> list[dict[str, int]]:
+        """Where captures currently show annotation labels instead of the app underneath."""
+        if not self._annot_in_capture:
+            return []
+        with self._lock:
+            return [a["label_rect"] for a in self._annotations if "label_rect" in a and not a.get("_hidden")]
 
     def clear_annotations(self, last_only: bool = False, annot_id: int | None = None) -> int:
         """Remove annotations (any thread); returns how many were removed.
@@ -822,12 +1005,62 @@ class OverlayController:
                     t.start()
         return self._ready.wait(timeout=3.0) and self._ctrl_hwnd is not None
 
+    def begin_background_activity(self) -> None:
+        """Arm Ctrl+Alt+Esc only: no glow or hidden cursor, and plain Escape stays the user's."""
+        if not self._closed and (self.esc_abort or self._use_wake()):
+            with self._lock:
+                self._bg_active_count += 1
+            self._ensure_started()
+            if self._use_wake():
+                with self._lock:
+                    self._wake_bg_held = True
+                self._wake_send("begin", mode="background")
+                if self._ctrl_hwnd:
+                    user32.PostMessageW(self._ctrl_hwnd, WM_OVERLAY_BG_SYNC, 0, 0)
+
+    def end_background_activity(self) -> None:
+        if self._closed:
+            return
+        with self._lock:
+            self._bg_active_count = max(0, self._bg_active_count - 1)
+            bg_active = self._bg_active_count
+        if bg_active == 0 and self._use_wake():
+            if self._ctrl_hwnd:
+                # Keep the porthole up between tool calls, or it would blink on every one.
+                user32.PostMessageW(self._ctrl_hwnd, WM_OVERLAY_BG_SYNC, 0, 0)
+            else:
+                self._end_background_session()
+
+    def _end_background_session(self) -> None:
+        with self._lock:
+            held, self._wake_bg_held = self._wake_bg_held, False
+        if held:
+            self._wake_send("watch", hwnd=None)
+            self._wake_send("end")
+
+    def _handle_bg_sync(self) -> None:
+        if not self._ctrl_hwnd:
+            return
+        with self._lock:
+            waiting = self._bg_active_count == 0 and self._wake_bg_held
+        if waiting:
+            delay_ms = max(50, round(self.idle_timeout_s * 1000))
+            user32.SetTimer(self._ctrl_hwnd, TIMER_BG_IDLE, delay_ms, None)
+        else:
+            user32.KillTimer(self._ctrl_hwnd, TIMER_BG_IDLE)
+
     def begin_activity(self) -> None:
         if (not self.enabled and not self.esc_abort) or self._closed:
             return
         with self._lock:
             self._active_count += 1
         if self._ensure_started() and self._ctrl_hwnd and self.enabled:
+            if self._use_wake():
+                with self._lock:
+                    held, self._wake_bg_held = self._wake_bg_held, False
+                if held:
+                    self._wake_send("watch", hwnd=None)
+                self._wake_send("begin", mode="control")
             user32.PostMessageW(self._ctrl_hwnd, WM_OVERLAY_SYNC, 0, 0)
 
     def end_activity(self) -> None:
@@ -837,6 +1070,8 @@ class OverlayController:
             self._active_count = max(0, self._active_count - 1)
             active = self._active_count
         if active == 0 and self._ctrl_hwnd and self.enabled:
+            if self._use_wake():
+                self._wake_send("idle")
             user32.PostMessageW(self._ctrl_hwnd, WM_OVERLAY_SYNC, 0, 0)
 
     def close(self) -> None:
@@ -846,10 +1081,17 @@ class OverlayController:
             self._closed = True
             hwnd = self._ctrl_hwnd
             thread = self._thread
+            client = self._wake_client if self._wake_owns_client else None
+            self._wake_client = None
         if hwnd:
             user32.PostMessageW(hwnd, WM_OVERLAY_QUIT, 0, 0)
         if thread and thread is not threading.current_thread():
             thread.join(timeout=3.0)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
         # Fallback if the overlay thread did not process QUIT: restore system state.
         self._on_glow_hidden()
 
@@ -882,37 +1124,28 @@ class OverlayController:
                 hwnd,
                 ctypes.get_last_error(),
             )
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = width
-        bmi.bmiHeader.biHeight = -height  # top-down DIB
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-        bits_ptr = ctypes.c_void_p()
         mem_dc = gdi32.CreateCompatibleDC(screen_dc)
         if not mem_dc:
             user32.DestroyWindow(hwnd)
             raise OSError(ctypes.get_last_error(), "CreateCompatibleDC failed")
-        hbmp = gdi32.CreateDIBSection(
-            mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0
-        )
-        if not hbmp or not bits_ptr.value:
+        try:
+            hbmp, bits = _create_dib(mem_dc, width, height)
+        except OSError:
             gdi32.DeleteDC(mem_dc)
             user32.DestroyWindow(hwnd)
-            raise OSError(ctypes.get_last_error(), "CreateDIBSection failed")
-        ctypes.memmove(bits_ptr.value, bgra, len(bgra))
+            raise
+        ctypes.memmove(bits, bgra, len(bgra))
         old_bmp = gdi32.SelectObject(mem_dc, hbmp)
         surf = _MonitorSurface(
             hwnd=int(hwnd),
             mem_dc=int(mem_dc),
-            hbmp=int(hbmp),
+            hbmp=hbmp,
             old_bmp=int(old_bmp),
             x=x,
             y=y,
             width=width,
             height=height,
-            bits=int(bits_ptr.value),
+            bits=bits,
         )
         _active_controllers[surf.hwnd] = self
         return surf
@@ -982,10 +1215,13 @@ class OverlayController:
             if ncode >= 0 and wparam in (WM_KEYDOWN, WM_SYSKEYDOWN) and lparam:
                 try:
                     kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                    if _is_physical_escape(kb.vkCode, kb.flags) and (
-                        self._active_count > 0 or self._visible or self._annot_visible
-                    ):
-                        self.trigger_abort()
+                    if _is_physical_escape(kb.vkCode, kb.flags):
+                        if self._active_count > 0 or self._visible or self._annot_visible:
+                            self.trigger_abort()
+                        elif all(
+                            user32.GetAsyncKeyState(vk) & 0x8000 for vk in (VK_CONTROL, VK_MENU)
+                        ):
+                            self.trigger_abort(hold_s=_BACKGROUND_ABORT_S)
                 except Exception:
                     pass
             return int(user32.CallNextHookEx(None, ncode, wparam, lparam))
@@ -1233,12 +1469,12 @@ class OverlayController:
         if self._alpha == target_alpha:
             if target_alpha == 0 and self._visible:
                 user32.KillTimer(self._ctrl_hwnd, TIMER_CURSOR)
+                self._on_glow_hidden()
                 for s in self._surfaces:
                     user32.ShowWindow(s.hwnd, SW_HIDE)
                 if self._cursor_surface is not None:
                     user32.ShowWindow(self._cursor_surface.hwnd, SW_HIDE)
                 self._visible = False
-                self._on_glow_hidden()
                 self._reset_border_bright()
             self._animating = False
             user32.KillTimer(self._ctrl_hwnd, TIMER_ANIM)
@@ -1253,6 +1489,10 @@ class OverlayController:
             active = self._active_count
         if active > 0:
             user32.KillTimer(self._ctrl_hwnd, TIMER_IDLE)
+            if self._use_wake():
+                self._visible = True
+                self._border_dim = False
+                return
             if self._border_dim:
                 self._exit_dim_to_active()
             else:
@@ -1273,12 +1513,12 @@ class OverlayController:
             user32.KillTimer(self._ctrl_hwnd, TIMER_ANIM)
             if self._target_alpha == 0 and self._visible:
                 user32.KillTimer(self._ctrl_hwnd, TIMER_CURSOR)
+                self._on_glow_hidden()
                 for s in self._surfaces:
                     user32.ShowWindow(s.hwnd, SW_HIDE)
                 if self._cursor_surface is not None:
                     user32.ShowWindow(self._cursor_surface.hwnd, SW_HIDE)
                 self._visible = False
-                self._on_glow_hidden()
                 self._reset_border_bright()
 
     def _hide_now(self) -> None:
@@ -1290,6 +1530,7 @@ class OverlayController:
             except Exception:
                 pass
         self._animating = False
+        self._on_glow_hidden()
         if self._surfaces or self._cursor_surface is not None:
             self._apply_alpha(0)
             for s in self._surfaces:
@@ -1297,7 +1538,6 @@ class OverlayController:
             if self._cursor_surface is not None:
                 user32.ShowWindow(self._cursor_surface.hwnd, SW_HIDE)
         self._visible = False
-        self._on_glow_hidden()
         # Escape terminates the whole session: wipe annotations too. Clear all
         # state flags before the expensive bright-bitmap repaint in
         # _reset_border_bright so observers never see a half-updated state.
@@ -1306,31 +1546,104 @@ class OverlayController:
         self._hide_annot_surfaces()
         self._reset_border_bright()
 
-    def _ensure_annot_surfaces(self) -> list[_MonitorSurface]:
-        """Create per-monitor annotation surfaces lazily (overlay thread only)."""
-        if self._annot_surfaces:
-            return self._annot_surfaces
-        ensure_dpi_awareness()
-        _ensure_class_registered()
-        screen_dc = user32.GetDC(None)
-        if not screen_dc:
-            raise OSError(ctypes.get_last_error(), "GetDC(NULL) failed")
-        try:
-            for x, y, width, height in _get_monitor_rects():
-                blank = bytes(width * height * 4)  # fully transparent premultiplied BGRA
-                self._annot_surfaces.append(
-                    self._create_layered_surface(
-                        screen_dc, x, y, width, height, blank,
-                        capture_excluded=not self._annot_in_capture,
+    def _paint_annotations(self, annots: list[dict[str, Any]]) -> None:
+        """Draw annotations, using one window per monitor just big enough for them. Overlay thread only."""
+        if not self._annot_surfaces:
+            ensure_dpi_awareness()
+            _ensure_class_registered()
+            screen_dc = user32.GetDC(None)
+            try:
+                for x, y, _, _ in _get_monitor_rects():
+                    self._annot_surfaces.append(
+                        self._create_layered_surface(
+                            screen_dc, x, y, 1, 1, bytes(4), capture_excluded=not self._annot_in_capture
+                        )
                     )
-                )
-        except Exception:
-            self._destroy_surfaces(self._annot_surfaces)
-            self._annot_surfaces = []
-            raise
-        finally:
-            user32.ReleaseDC(None, screen_dc)
-        return self._annot_surfaces
+            finally:
+                user32.ReleaseDC(None, screen_dc)
+        for surf, (mx, my, mw, mh) in zip(self._annot_surfaces, _get_monitor_rects()):
+            areas = []
+            for annot in annots:
+                x, y, w, h = bounds_of(annot)
+                x0, y0, x1, y1 = max(x, mx), max(y, my), min(x + w, mx + mw), min(y + h, my + mh)
+                if x1 > x0 and y1 > y0:
+                    areas.append((x0, y0, x1, y1))
+            if not areas:
+                user32.ShowWindow(surf.hwnd, SW_HIDE)
+                continue
+            x0, y0 = min(a[0] for a in areas), min(a[1] for a in areas)
+            x1, y1 = max(a[2] for a in areas), max(a[3] for a in areas)
+            image = render_annotations_rgba(x1 - x0, y1 - y0, x0, y0, annots)
+            surf.x, surf.y = x0, y0
+            self._resize_surface(surf, x1 - x0, y1 - y0)
+            self._update_surface_bitmap(surf, _premultiply_rgba_to_bgra(image))
+            user32.ShowWindow(surf.hwnd, SW_SHOWNOACTIVATE)
+
+    def _resize_surface(self, surf: _MonitorSurface, width: int, height: int) -> None:
+        if (surf.width, surf.height) == (width, height):
+            return
+        hbmp, bits = _create_dib(surf.mem_dc, width, height)
+        gdi32.SelectObject(surf.mem_dc, hbmp)
+        gdi32.DeleteObject(surf.hbmp)
+        surf.hbmp, surf.bits, surf.width, surf.height = hbmp, bits, width, height
+
+    def _follow_windows(self) -> None:
+        """Keep annotations on the windows they belong to. Overlay thread only."""
+        with self._lock:
+            before = list(self._annotations)
+        tracked = [_track_window(a) for a in before]
+        if any(moved for _, moved in tracked):
+            self._following_fast_until = time.monotonic() + _FOLLOW_MOVING_S
+        if any(new is not old for (new, _), old in zip(tracked, before)):
+            changed = {id(old): new for (new, _), old in zip(tracked, before)}
+            with self._lock:
+                same = [id(a) for a in self._annotations] == [id(a) for a in before]
+                self._annotations = [
+                    new for a in self._annotations if (new := changed.get(id(a), a)) is not None
+                ]
+            if same and self._slide_annotations(before, [new for new, _ in tracked]):
+                self._schedule_follow()
+            else:
+                self._handle_annot_sync()
+        else:
+            self._schedule_follow()
+
+    def _slide_annotations(self, before: list[dict[str, Any]], after: list[dict[str, Any] | None]) -> bool:
+        """Move the finished picture if everything on it moved together. False if it has to be redrawn."""
+        steps = set()
+        for old, new in zip(before, after):
+            if new is None or bool(old.get("_hidden")) != bool(new.get("_hidden")):
+                return False
+            if not new.get("_hidden"):
+                (x0, y0, _, _), (x1, y1, _, _) = bounds_of(old), bounds_of(new)
+                steps.add((x1 - x0, y1 - y0))
+        shown = [s for s in self._annot_surfaces if user32.IsWindowVisible(s.hwnd)]
+        if len(steps) != 1 or len(shown) != 1:
+            return False
+        surf, (dx, dy) = shown[0], steps.pop()
+        x, y = surf.x + dx, surf.y + dy
+        index = self._annot_surfaces.index(surf)
+        mx, my, mw, mh = _get_monitor_rects()[index]
+
+        def _fits(left: int, top: int) -> bool:
+            return left > mx and top > my and left + surf.width < mx + mw and top + surf.height < my + mh
+
+        # At a screen edge the picture is cut off, so sliding it would leave part of it missing.
+        if not (_fits(surf.x, surf.y) and _fits(x, y)):
+            return False
+        surf.x, surf.y = x, y
+        return bool(user32.SetWindowPos(surf.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+
+    def _schedule_follow(self) -> None:
+        if not self._ctrl_hwnd:
+            return
+        with self._lock:
+            wanted = any("_hwnd" in a for a in self._annotations)
+        if wanted:
+            fast = time.monotonic() < self._following_fast_until
+            user32.SetTimer(self._ctrl_hwnd, TIMER_FOLLOW, _FRAME_MS if fast else _FOLLOW_MS, None)
+        else:
+            user32.KillTimer(self._ctrl_hwnd, TIMER_FOLLOW)
 
     def _update_surface_bitmap(self, surf: _MonitorSurface, bgra: bytes) -> None:
         """Replace a layered surface's pixels and repaint at full alpha (overlay thread only)."""
@@ -1369,23 +1682,30 @@ class OverlayController:
         with self._lock:
             annots = [dict(a) for a in self._annotations]
             active = self._active_count
+        self._schedule_follow()
         if not annots:
             self._hide_annot_surfaces()
             if self._border_dim and active == 0:
-                # Last annotation cleared while dim: fade the dim glow out.
-                self._start_fade(0, _FADE_OUT_MS)
+                if self._use_wake():
+                    self._border_dim = False
+                    self._visible = False
+                    self._wake_send("end")
+                else:
+                    # Last annotation cleared while dim: fade the dim glow out.
+                    self._start_fade(0, _FADE_OUT_MS)
             return
         try:
-            for s in self._ensure_annot_surfaces():
-                rgba = render_annotations_rgba(s.width, s.height, s.x, s.y, annots)
-                self._update_surface_bitmap(s, _premultiply_rgba_to_bgra(rgba))
-                user32.ShowWindow(s.hwnd, SW_SHOWNOACTIVATE)
+            self._paint_annotations([a for a in annots if not a.get("_hidden")])
             self._annot_visible = True
         except Exception as exc:
             logger.warning("Failed to render annotations: %s", exc)
             return
         if active == 0:
-            if not self._visible:
+            if self._use_wake():
+                self._visible = True
+                self._border_dim = True
+                self._wake_send("hold")
+            elif not self._visible:
                 # Border was hidden: bring up the dim glow + Esc banner with the annotations.
                 self._enter_dim_mode()
             elif self._animating and self._target_alpha == 0:
@@ -1406,6 +1726,32 @@ class OverlayController:
         if to_destroy:
             self._destroy_surfaces(to_destroy)
 
+    def _handle_fallback_to_classic(self) -> None:
+        """Switch from Wake to classic Win32 border/cursor mid-session. Overlay thread only."""
+        if not self.enabled or self._surfaces:
+            return
+        try:
+            self._surfaces = self._create_surfaces()
+            self._cursor_surface = self._create_cursor_surface()
+            self._install_mouse_hook()
+        except Exception as exc:
+            logger.warning("Failed to initialize classic fallback overlay: %s", exc)
+            return
+        with self._lock:
+            active = self._active_count
+        if active > 0:
+            self._visible = False
+            self._border_dim = False
+            self._start_fade(255, _FADE_IN_MS)
+        elif self._annot_visible:
+            self._enter_dim_mode()
+        elif self._visible:
+            self._visible = False
+            self._start_fade(255, _FADE_IN_MS)
+            delay_ms = max(50, round(self.idle_timeout_s * 1000))
+            if self._ctrl_hwnd:
+                user32.SetTimer(self._ctrl_hwnd, TIMER_IDLE, delay_ms, None)
+
     def _handle_message(self, hwnd: int, msg: int, wparam: int, _lparam: int) -> int | None:
         if msg == WM_OVERLAY_SYNC:
             self._handle_sync()
@@ -1416,6 +1762,12 @@ class OverlayController:
         if msg == WM_OVERLAY_ANNOT_SYNC:
             self._handle_annot_sync()
             return 0
+        if msg == WM_OVERLAY_BG_SYNC:
+            self._handle_bg_sync()
+            return 0
+        if msg == WM_OVERLAY_FALLBACK:
+            self._handle_fallback_to_classic()
+            return 0
         if msg == WM_TIMER:
             if wparam == TIMER_ANIM:
                 self._handle_anim_tick()
@@ -1423,12 +1775,31 @@ class OverlayController:
             if wparam == TIMER_CURSOR:
                 self._update_cursor_surface(self._alpha)
                 return 0
+            if wparam == TIMER_FOLLOW:
+                self._follow_windows()
+                return 0
+            if wparam == TIMER_BG_IDLE:
+                user32.KillTimer(hwnd, TIMER_BG_IDLE)
+                with self._lock:
+                    bg_active = self._bg_active_count
+                if bg_active == 0:
+                    self._end_background_session()
+                return 0
             if wparam == TIMER_IDLE:
                 user32.KillTimer(hwnd, TIMER_IDLE)
                 with self._lock:
                     active = self._active_count
                 if active == 0:
-                    if self._annot_visible:
+                    if self._use_wake():
+                        if self._annot_visible:
+                            self._visible = True
+                            self._border_dim = True
+                            self._wake_send("hold")
+                        else:
+                            self._visible = False
+                            self._border_dim = False
+                            self._wake_send("end")
+                    elif self._annot_visible:
                         # Annotations remain on screen: dim the glow instead of hiding it.
                         self._enter_dim_mode()
                     else:
@@ -1452,7 +1823,7 @@ class OverlayController:
 
     def _run_loop(self) -> None:
         try:
-            if self.enabled:
+            if self.enabled and not self._use_wake():
                 self._surfaces = self._create_surfaces()
                 self._cursor_surface = self._create_cursor_surface()
                 if self._surfaces:

@@ -10,7 +10,9 @@ import pytest
 
 from wincua.annotations import (
     KINDS,
+    bounds_of,
     make_annotation,
+    occupied,
     parse_color,
     render_annotations_rgba,
 )
@@ -34,294 +36,187 @@ def _max_alpha(img) -> int:
     return int(img.getchannel("A").getextrema()[1])
 
 
-def test_parse_color_names_and_hex() -> None:
-    assert parse_color(None, (1, 2, 3, 110)) == (1, 2, 3, 110)
-    assert parse_color("red", (0, 0, 0, 110)) == (255, 69, 58, 110)  # keeps default alpha
-    assert parse_color("#11223344", (0, 0, 0, 255)) == (17, 34, 51, 68)
-    assert parse_color("#112233", (0, 0, 0, 110)) == (17, 34, 51, 110)
-    assert parse_color("  BLUE ", (0, 0, 0, 255)) == (30, 144, 255, 255)
+GREEN = [11, 136, 83]
 
 
-def test_parse_color_invalid_raises() -> None:
-    with pytest.raises(ValueError, match="Invalid color"):
-        parse_color("notacolor", (0, 0, 0, 255))
-    with pytest.raises(ValueError, match="Invalid color"):
-        parse_color("#12345", (0, 0, 0, 255))
-    with pytest.raises(ValueError, match="Invalid color"):
-        parse_color("#GGGGGG", (0, 0, 0, 255))
+def _rect(x: int, y: int, width: int = 0, height: int = 0) -> dict[str, int]:
+    return {"x": x, "y": y, "width": width, "height": height}
 
 
-def test_make_annotation_defaults() -> None:
-    box = make_annotation("box", rect={"x": 10, "y": 20, "width": 100, "height": 50})
-    assert box["kind"] == "box"
-    assert box["color"] == [30, 144, 255, 255]
-    assert box["thickness"] == 4
-    assert box["rect"] == {"x": 10, "y": 20, "width": 100, "height": 50}
-
-    hl_region = make_annotation("highlight", rect={"x": 0, "y": 0, "width": 50, "height": 20})
-    assert hl_region["color"] == [255, 214, 10, 110]  # translucent marker yellow
-
-    hl_stroke = make_annotation("highlight", points=[{"x": 0, "y": 0}, {"x": 10, "y": 10}])
-    assert hl_stroke["thickness"] == 18  # fat marker stroke
-
-    pen = make_annotation("pen", points=[{"x": 0, "y": 0}, {"x": 10, "y": 10}], arrow=True)
-    assert pen["color"] == [255, 69, 58, 255]
-    assert pen["arrow"] is True
-
-    text = make_annotation("text", rect={"x": 5, "y": 6}, text="hello")
-    assert text["font_size"] == 22
-    assert text["color"] == [255, 255, 255, 255]
-    assert text["text"] == "hello"
-
-    # points are dropped for kinds that cannot render them
-    boxed = make_annotation(
-        "box",
-        rect={"x": 0, "y": 0, "width": 10, "height": 10},
-        points=[{"x": 0, "y": 0}, {"x": 5, "y": 5}],
+def _overlaps(a: dict[str, int], b: dict[str, int]) -> bool:
+    return (
+        a["x"] < b["x"] + b["width"] and b["x"] < a["x"] + a["width"]
+        and a["y"] < b["y"] + b["height"] and b["y"] < a["y"] + a["height"]
     )
-    assert "points" not in boxed
 
 
-def test_make_annotation_validation() -> None:
-    with pytest.raises(ValueError, match="Invalid annotation kind"):
-        make_annotation("triangle", rect={"x": 0, "y": 0, "width": 10, "height": 10})
-    with pytest.raises(ValueError, match="requires rect"):
-        make_annotation("box")
-    with pytest.raises(ValueError, match="positive width/height"):
-        make_annotation("circle", rect={"x": 0, "y": 0, "width": 0, "height": 10})
-    with pytest.raises(ValueError, match="requires points"):
-        make_annotation("pen", rect={"x": 0, "y": 0, "width": 10, "height": 10})
-    with pytest.raises(ValueError, match="at least 2"):
-        make_annotation("pen", points=[{"x": 0, "y": 0}])
-    with pytest.raises(ValueError, match="highlight requires rect"):
-        make_annotation("highlight")
-    with pytest.raises(ValueError, match="non-empty text"):
-        make_annotation("text", rect={"x": 0, "y": 0}, text="  ")
-    with pytest.raises(ValueError, match="x/y position"):
-        make_annotation("text", text="hi")
-    with pytest.raises(ValueError, match="Invalid color"):
-        make_annotation("box", rect={"x": 0, "y": 0, "width": 10, "height": 10}, color="nope")
-    assert set(KINDS) == {"box", "circle", "highlight", "pen", "text"}
+def _is_green(pixel) -> bool:
+    r, g, b, a = pixel
+    return a > 200 and r < 50 and 110 < g < 165 and 60 < b < 110
 
 
-def test_render_box_outline_and_fill() -> None:
-    box = make_annotation("box", rect={"x": 50, "y": 40, "width": 120, "height": 80})
-    img = render_annotations_rgba(400, 300, 0, 0, [box])
-    assert img.size == (400, 300)
+def test_parse_color() -> None:
+    assert parse_color(None) == (11, 136, 83, 255)
+    assert parse_color("red", 110)[3] == 110
+    assert parse_color("#11223344") == (17, 34, 51, 68)
+    assert parse_color("#112233", 110) == (17, 34, 51, 110)
+    assert parse_color("  BLUE ") == parse_color("blue")
+    for bad in ("notacolor", "#12345", "#GGGGGG"):
+        with pytest.raises(ValueError, match="Invalid color"):
+            parse_color(bad)
 
-    r, g, b, a = img.getpixel((110, 41))  # top edge, middle
-    assert a > 200 and b > 200 and r < 100  # solid dodger-blue outline
-    assert img.getpixel((110, 80))[3] == 0  # center stays transparent without fill
 
-    filled = make_annotation(
-        "box", rect={"x": 50, "y": 40, "width": 120, "height": 80}, fill=True
+def test_defaults_match_wake_and_follow_display_scaling() -> None:
+    box = make_annotation("box", rect=_rect(100, 100, 100, 50), text="Hi")
+    assert box["color"][:3] == GREEN
+    large = make_annotation("box", rect=_rect(100, 100, 100, 50), text="Hi", scale=2.0)
+    assert large["thickness"] > box["thickness"]
+    assert large["label_rect"]["height"] > 1.7 * box["label_rect"]["height"]
+    assert make_annotation("highlight", rect=_rect(0, 0, 50, 20))["color"][3] < 128
+    # Outlines leave the element itself uncovered.
+    assert box["rect"]["x"] < 100 and box["rect"]["width"] > 100
+
+
+def test_validation() -> None:
+    for args, message in (
+        (("triangle", {"rect": _rect(0, 0, 9, 9)}), "Invalid annotation kind"),
+        (("box", {}), "something to mark"),
+        (("circle", {"rect": _rect(0, 0, 0, 10)}), "needs an area"),
+        (("pen", {"rect": _rect(0, 0, 10, 10)}), "needs points"),
+        (("pen", {"points": [{"x": 0, "y": 0}]}), "at least 2"),
+        (("arrow", {"points": [(5, 5), (5, 5)]}), "at least 2 different"),
+        (("text", {"rect": _rect(0, 0), "text": "  "}), "needs text"),
+        (("box", {"rect": _rect(0, 0, 9, 9), "color": "nope"}), "Invalid color"),
+        (("box", {"rect": _rect(0, 0, 9, 9), "side": "tl"}), "Invalid side"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            make_annotation(args[0], **args[1])
+    assert set(KINDS) == {"box", "circle", "highlight", "arrow", "pen", "text"}
+
+
+def test_labels_stay_on_screen_and_off_their_target() -> None:
+    screen = _rect(0, 0, 1000, 700)
+    for x, y in ((4, 4), (880, 4), (4, 640), (880, 640), (450, 640)):
+        target = _rect(x, y, 110, 40)
+        for side in (None, "below", "above", "left", "right"):
+            a = make_annotation("box", rect=target, text="A label of some length", side=side, bounds=screen)
+            label = a["label_rect"]
+            assert label["x"] >= 0 and label["x"] + label["width"] <= 1000
+            assert label["y"] >= 0 and label["y"] + label["height"] <= 700
+            assert not _overlaps(label, a["rect"]), (x, y, side)
+
+
+def test_labels_avoid_other_marks_and_honour_side() -> None:
+    screen = _rect(0, 0, 1000, 700)
+    first = make_annotation("box", rect=_rect(400, 200, 120, 40), text="First", bounds=screen)
+    assert first["label_rect"]["y"] > 240
+    second = make_annotation("box", rect=_rect(400, 300, 120, 40), bounds=screen)
+    crowded = make_annotation(
+        "box", rect=_rect(400, 200, 120, 60), text="First", bounds=screen, avoid=occupied(second)
     )
-    img2 = render_annotations_rgba(400, 300, 0, 0, [filled])
-    fr, fg, fb, fa = img2.getpixel((110, 80))
-    assert 0 < fa <= 60 and fb > fr  # translucent blue tint inside
+    assert not _overlaps(crowded["label_rect"], second["rect"])
+    right = make_annotation("box", rect=_rect(400, 200, 120, 40), text="First", side="right", bounds=screen)
+    assert right["label_rect"]["x"] >= 520
 
 
-def test_render_circle() -> None:
-    circle = make_annotation("circle", rect={"x": 100, "y": 60, "width": 100, "height": 100})
-    img = render_annotations_rgba(400, 300, 0, 0, [circle])
-    r, g, b, a = img.getpixel((150, 61))  # top of the ellipse
-    assert a > 200 and r > 200 and g < 120  # red outline
-    assert img.getpixel((101, 61))[3] < 60  # bounding-box corner is outside the ellipse
-    assert img.getpixel((150, 110))[3] == 0  # center transparent without fill
+def test_labels_go_where_the_app_shows_nothing() -> None:
+    target, screen = _rect(400, 200, 120, 40), _rect(0, 0, 1000, 700)
+    busy = {"below": 0.12, "above": 0.05, "right": 0.0, "left": 0.02}
+
+    def clutter(areas):
+        return [busy["below" if y > 240 else "above" if y < 170 else "right" if x > 500 else "left"] for x, y, _, _ in areas]
+
+    a = make_annotation("box", rect=target, text="First", bounds=screen, clutter=clutter)
+    assert a["label_rect"]["x"] > 520
+    asked = make_annotation("box", rect=target, text="First", bounds=screen, clutter=clutter, side="below")
+    assert asked["label_rect"]["y"] > 240
+    empty = make_annotation("box", rect=target, text="First", bounds=screen, clutter=lambda areas: [0.003] * 4)
+    assert empty["label_rect"]["y"] > 240, "below unless there is a reason"
 
 
-def test_render_highlight_region_and_stroke() -> None:
-    region = make_annotation("highlight", rect={"x": 60, "y": 200, "width": 200, "height": 30})
+def test_long_labels_wrap_and_points_place_the_corner() -> None:
+    short = make_annotation("text", rect=_rect(100, 100), text="Hi")
+    assert (short["label_rect"]["x"], short["label_rect"]["y"]) == (100, 100)
+    long = make_annotation("text", rect=_rect(100, 100), text="word " * 60)
+    assert long["label_rect"]["width"] < 400
+    assert long["label_rect"]["height"] > 3 * short["label_rect"]["height"]
+    assert make_annotation("text", rect=_rect(0, 0), text="x" * 400)["label_rect"]["width"] < 400
+
+
+def test_render_outlines_and_highlight() -> None:
+    for kind in ("box", "circle"):
+        a = make_annotation(kind, rect=_rect(100, 80, 120, 80))
+        img = render_annotations_rgba(400, 300, 0, 0, [a])
+        assert img.size == (400, 300)
+        assert _is_green(img.getpixel((160, a["rect"]["y"] + 1)))
+        assert img.getpixel((160, 120))[3] == 0, "the marked element stays clear"
+    region = make_annotation("highlight", rect=_rect(60, 200, 200, 30))
     img = render_annotations_rgba(400, 300, 0, 0, [region])
-    r, g, b, a = img.getpixel((150, 215))
-    assert r > 200 and g > 180 and b < 120 and 60 <= a <= 160  # translucent yellow
-    assert img.getpixel((150, 260))[3] == 0  # outside the region
-
-    stroke = make_annotation("highlight", points=[{"x": 50, "y": 50}, {"x": 200, "y": 50}])
-    img2 = render_annotations_rgba(400, 300, 0, 0, [stroke])
-    r, g, b, a = img2.getpixel((125, 50))
-    assert r > 200 and g > 180 and 60 <= a <= 160  # marker stroke over the line
-    assert img2.getpixel((125, 80))[3] == 0  # below the 18px stroke
+    assert 40 <= img.getpixel((150, 215))[3] <= 128
+    assert img.getpixel((150, 260))[3] == 0
 
 
-def test_render_pen_with_arrow() -> None:
-    pts = [{"x": 400, "y": 300}, {"x": 500, "y": 350}, {"x": 450, "y": 400}]
-    plain = make_annotation("pen", points=pts)
-    arrowed = make_annotation("pen", points=pts, arrow=True)
-    img_plain = render_annotations_rgba(800, 600, 0, 0, [plain])
-    img_arrow = render_annotations_rgba(800, 600, 0, 0, [arrowed])
+def test_arrow_points_at_its_target() -> None:
+    a = make_annotation("arrow", rect=_rect(300, 300, 100, 40), text="Here", bounds=_rect(0, 0, 800, 700))
+    tip, start = a["points"][-1], a["points"][0]
+    assert 296 <= tip[0] <= 404 and 290 <= tip[1] <= 350
+    assert not _overlaps(a["label_rect"], _rect(300, 300, 100, 40))
+    img = render_annotations_rgba(800, 700, 0, 0, [a])
+    near_tip = [img.getpixel((round(tip[0]) + dx, round(tip[1]) + dy)) for dx in range(-8, 9) for dy in range(-8, 9)]
+    assert any(_is_green(p) for p in near_tip)
+    assert abs(start[1] - tip[1]) > 20 or abs(start[0] - tip[0]) > 20
 
-    r, g, b, a = img_plain.getpixel((450, 325))  # midpoint of first segment
-    assert a > 200 and r > 200  # solid red stroke
-
-    # Arrowhead wing near the tip (450, 400): off the main line, only present with arrow=True
-    assert img_arrow.getpixel((454, 386))[3] > 120
-    assert img_plain.getpixel((454, 386))[3] < 60
-
-    # The arrowhead adds a substantial cluster of strong pixels around the tip
-    def _strong_pixels(img) -> int:
-        return sum(
-            1
-            for y in range(375, 425)
-            for x in range(425, 485)
-            if img.getpixel((x, y))[3] > 120
-        )
-
-    assert _strong_pixels(img_arrow) >= _strong_pixels(img_plain) + 40
+    drawn = make_annotation("arrow", points=[{"x": 50, "y": 50}, {"x": 200, "y": 60}])
+    assert drawn["points"][-1] == (200.0, 60.0)
 
 
-def test_render_text_label() -> None:
-    label = make_annotation("text", rect={"x": 55, "y": 130}, text="Hi", background=True)
-    img = render_annotations_rgba(400, 300, 0, 0, [label])
-    r, g, b, a = img.getpixel((58, 133))  # inside the pill, near its top-left
-    assert a > 200 and r < 60 and g < 60 and b < 80  # dark pill background
-
-    found_white = False
-    for y in range(130, 170):
-        for x in range(55, 140):
-            pr, pg, pb, pa = img.getpixel((x, y))
-            if pa > 200 and pr > 200 and pg > 200 and pb > 200:
-                found_white = True
-                break
-        if found_white:
-            break
-    assert found_white is True  # white text rendered on the pill
-
-    yellow = make_annotation("text", rect={"x": 55, "y": 130}, text="Hi", color="yellow", background=True)
-    img2 = render_annotations_rgba(400, 300, 0, 0, [yellow])
-    found_yellow = any(
-        img2.getpixel((x, y))[3] > 200
-        and img2.getpixel((x, y))[0] > 200
-        and img2.getpixel((x, y))[1] > 180
-        and img2.getpixel((x, y))[2] < 120
-        for y in range(130, 170)
-        for x in range(55, 140)
-    )
-    assert found_yellow is True
+def test_pen_is_one_unbroken_line() -> None:
+    pen = make_annotation("pen", points=[{"x": 40, "y": 100}, {"x": 200, "y": 100}, {"x": 340, "y": 100}])
+    img = render_annotations_rgba(400, 200, 0, 0, [pen])
+    assert all(_is_green(img.getpixel((x, 100))) for x in range(44, 336))
 
 
-def test_render_text_label_no_background() -> None:
-    """Default: bare text with a contrast outline, no pill (padding corner stays transparent)."""
-    label = make_annotation("text", rect={"x": 55, "y": 130}, text="Hi")
-    assert label["background"] is False
-    img = render_annotations_rgba(400, 300, 0, 0, [label])
-    # padding corner of the label box: transparent without a pill
-    assert img.getpixel((58, 133))[3] == 0
-    # but glyph pixels exist (white text + dark outline)
-    found_text = any(
-        img.getpixel((x, y))[3] > 200 for y in range(130, 170) for x in range(55, 140)
-    )
-    assert found_text is True
+@pytest.mark.parametrize("dark", [True, False])
+def test_label_text_is_readable(dark: bool) -> None:
+    from wincua.wake.motion import contrast_ratio
+
+    label = make_annotation("text", rect=_rect(50, 50), text="HHHH", dark=dark)
+    img = render_annotations_rgba(400, 200, 0, 0, [label])
+    r = label["label_rect"]
+    row = [img.getpixel((x, r["y"] + r["height"] // 2)) for x in range(r["x"] + 30, r["x"] + r["width"] - 8)]
+    assert all(p[3] == 255 for p in row), "opaque, so the app underneath does not matter"
+    colors = sorted((tuple(c / 255 for c in p[:3]) for p in row), key=sum)
+    assert contrast_ratio(colors[0], colors[-1]) > 7
 
 
-def test_render_text_label_custom_background() -> None:
-    label = make_annotation("text", rect={"x": 55, "y": 130}, text="Hi", background="#FF0000")
-    assert label["background"] == [255, 0, 0, 224]
-    img = render_annotations_rgba(400, 300, 0, 0, [label])
-    r, g, b, a = img.getpixel((58, 133))
-    assert a > 200 and r > 200 and g < 90 and b < 90  # custom red pill
-
-
-def test_text_anchor_resolution() -> None:
-    # Point target: default 'tl' puts the label's top-left at (x, y)
-    a = make_annotation("text", rect={"x": 100, "y": 100}, text="Hi")
-    assert a["anchor"] == "tl"
-    assert (a["rect"]["x"], a["rect"]["y"]) == (100, 100)
-    pw, ph = a["rect"]["width"], a["rect"]["height"]
-    assert pw > 0 and ph > 0  # rect is the resolved label bbox
-
-    # Point target with grid anchor: label's bottom-right at (x, y)
-    b = make_annotation("text", rect={"x": 100, "y": 100}, text="Hi", anchor="br")
-    assert (b["rect"]["x"], b["rect"]["y"]) == (100 - pw, 100 - ph)
-
-    # Region target: default 'below' centers the label under the region (+gap)
-    c = make_annotation("text", rect={"x": 100, "y": 100, "width": 200, "height": 50}, text="Hi")
-    assert c["anchor"] == "below"
-    assert c["rect"]["y"] == 150 + 6  # bottom + default gap (padding=6)
-    assert c["rect"]["x"] == round(100 + 100 - pw / 2)  # horizontally centered
-
-    # Region target with explicit anchors
-    d = make_annotation("text", rect={"x": 100, "y": 100, "width": 200, "height": 50}, text="Hi", anchor="above")
-    assert d["rect"]["y"] == 100 - ph - 6
-    e = make_annotation("text", rect={"x": 100, "y": 100, "width": 200, "height": 50}, text="Hi", anchor="right")
-    assert e["rect"]["x"] == 300 + 6
-    f = make_annotation("text", rect={"x": 100, "y": 100, "width": 200, "height": 50}, text="Hi", anchor="mc")
-    assert (f["rect"]["x"], f["rect"]["y"]) == (round(200 - pw / 2), round(125 - ph / 2))
-
-    # Custom gap via padding
-    g = make_annotation("text", rect={"x": 100, "y": 100, "width": 200, "height": 50}, text="Hi", padding=20)
-    assert g["rect"]["y"] == 150 + 20
-
-    with pytest.raises(ValueError, match="Invalid anchor"):
-        make_annotation("text", rect={"x": 0, "y": 0}, text="Hi", anchor="sideways")
-
-
-def test_measure_label_predicts_size() -> None:
-    from wincua.annotations import measure_label
-
-    w, h = measure_label("Hello", 22)
-    a = make_annotation("text", rect={"x": 0, "y": 0}, text="Hello")
-    assert (a["rect"]["width"], a["rect"]["height"]) == (w, h)
-    w2, _ = measure_label("Hello world this is longer", 22)
-    assert w2 > w  # longer text -> wider label
-
-
-def test_arrow_minimum_segment() -> None:
-    import math
-
-    from wincua.annotations import MIN_ARROW_SEGMENT
-
-    # Short final segment is extended along its direction so the head is visible
-    p = make_annotation("pen", points=[{"x": 1840, "y": 500}, {"x": 1820, "y": 500}], arrow=True)
-    p0, p1 = p["points"][-2], p["points"][-1]
-    seg = math.hypot(p1["x"] - p0["x"], p1["y"] - p0["y"])
-    assert seg == MIN_ARROW_SEGMENT
-    assert p1["x"] == 1800  # extended leftward along the segment direction
-
-    # Long segments are untouched
-    q = make_annotation("pen", points=[{"x": 0, "y": 0}, {"x": 200, "y": 0}], arrow=True)
-    assert q["points"][-1] == {"x": 200, "y": 0}
-
-    with pytest.raises(ValueError, match="non-zero final segment"):
-        make_annotation("pen", points=[{"x": 5, "y": 5}, {"x": 5, "y": 5}], arrow=True)
-
-
-def test_render_origin_offset_and_clipping() -> None:
-    # Monitor at screen origin (500, 200): a box at screen (550, 250) lands at local (50, 50)
-    box = make_annotation("box", rect={"x": 550, "y": 250, "width": 100, "height": 80})
+def test_offset_clipping_and_premultiplied_pixels() -> None:
+    box = make_annotation("box", rect=_rect(550, 250, 100, 80))
     img = render_annotations_rgba(400, 300, 500, 200, [box])
-    r, g, b, a = img.getpixel((100, 51))
-    assert a > 200 and b > 200  # top edge at local y=50
-    assert img.getpixel((100, 45))[3] == 0  # above the box
+    assert _is_green(img.getpixel((100, box["rect"]["y"] - 200 + 1)))
+    away = make_annotation("box", rect=_rect(-5000, -5000, 100, 100))
+    assert _max_alpha(render_annotations_rgba(400, 300, 0, 0, [away])) == 0
+    assert _max_alpha(render_annotations_rgba(200, 150, 0, 0, [])) == 0
 
-    # Partially off-screen box still renders its visible part without error
-    clipped = make_annotation("box", rect={"x": -50, "y": -50, "width": 200, "height": 200})
-    img2 = render_annotations_rgba(400, 300, 0, 0, [clipped])
-    assert img2.getpixel((147, 75))[3] > 200  # right edge visible
-
-    # Fully off-screen annotation renders nothing
-    offscreen = make_annotation("box", rect={"x": -5000, "y": -5000, "width": 100, "height": 100})
-    img3 = render_annotations_rgba(400, 300, 0, 0, [offscreen])
-    assert _max_alpha(img3) == 0
-
-
-def test_render_empty_and_premultiplied_invariant() -> None:
-    img = render_annotations_rgba(200, 150, 0, 0, [])
-    assert img.size == (200, 150)
-    assert _max_alpha(img) == 0
-
-    annots = [
-        make_annotation("box", rect={"x": 20, "y": 20, "width": 100, "height": 60}, fill=True),
-        make_annotation("highlight", rect={"x": 40, "y": 40, "width": 80, "height": 30}),
-        make_annotation("pen", points=[{"x": 10, "y": 100}, {"x": 150, "y": 120}], arrow=True),
-        make_annotation("text", rect={"x": 25, "y": 90}, text="ok"),
+    marks = [
+        make_annotation("box", rect=_rect(-20, 20, 100, 60), text="Partly off", number=3),
+        make_annotation("highlight", rect=_rect(40, 40, 80, 30)),
+        make_annotation("arrow", rect=_rect(150, 110, 90, 90), number=12),
     ]
-    rgba = render_annotations_rgba(200, 150, 0, 0, annots)
-    bgra = _premultiply_rgba_to_bgra(rgba)
+    bgra = _premultiply_rgba_to_bgra(render_annotations_rgba(200, 150, 0, 0, marks))
     assert len(bgra) == 200 * 150 * 4
-    for i in range(0, len(bgra), 4):
-        b, g, r, a = bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]
-        assert b <= a and g <= a and r <= a  # valid premultiplied pixels
+    assert all(max(bgra[i : i + 3]) <= bgra[i + 3] for i in range(0, len(bgra), 4))
+
+
+def test_paint_stays_inside_the_reported_bounds() -> None:
+    for a in (
+        make_annotation("box", rect=_rect(300, 200, 100, 40), text="Label", number=1),
+        make_annotation("arrow", rect=_rect(300, 200, 100, 40), text="Label"),
+        make_annotation("pen", points=[(200, 200), (260, 120), (330, 260)]),
+        make_annotation("circle", rect=_rect(300, 200, 100, 40), number=2),
+    ):
+        x, y, w, h = bounds_of(a)
+        left, top, right, bottom = render_annotations_rgba(800, 600, 0, 0, [a]).getbbox()
+        assert left > x and top > y and right < x + w and bottom < y + h, a["kind"]
 
 
 def test_annotation_lifecycle_and_capture_exclusion() -> None:

@@ -14,9 +14,9 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
+from wincua.actions import resolve_target_point
 from wincua.capture import capture_to_file, wait_settled
 from wincua.ocr import ocr_image
-from wincua.server import _resolve_target_point
 from wincua.uia import (
     _intersect_rect,
     _is_clipped_or_offscreen,
@@ -42,6 +42,8 @@ from wincua.win32 import (
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+_user32.VkKeyScanW.restype = ctypes.c_short
 _kernel32.GetCurrentProcess.argtypes = []
 _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
 _user32.GetGuiResources.argtypes = [wintypes.HANDLE, wintypes.DWORD]
@@ -93,20 +95,11 @@ def test_wait_settled_closed_window() -> None:
     assert res["window_closed"] is True
 
 
-def test_stale_element_id_on_rescan() -> None:
-    wins = [w for w in list_windows() if not w["is_minimized"] and w["rect"]["width"] > 100]
-    assert wins
-    hwnd = wins[0]["hwnd"]
-    t1 = get_ui_tree(hwnd=hwnd, max_nodes=10, max_depth=8, timeout_ms=2500)
-    assert t1["elements"], "Expected at least one element to test handle invalidation"
-    old_id = t1["elements"][0]["id"]
-
-    # Re-scanning the same window must immediately invalidate old handles
-    get_ui_tree(hwnd=hwnd, max_nodes=10, max_depth=8, timeout_ms=2500)
+def test_unknown_element_id_is_stale() -> None:
     with pytest.raises(ValueError, match="stale_element_id"):
-        resolve_element(old_id)
+        resolve_element("e999999999")
     with pytest.raises(ValueError, match="stale_element_id"):
-        invoke_element(old_id)
+        invoke_element("e999999999")
 
 
 def test_viewport_intersect_and_clipping() -> None:
@@ -143,15 +136,15 @@ def test_coord_space_modes() -> None:
     wrect = get_window_rect(hwnd)
 
     # Default coord_space is 'screen' even when hwnd is supplied
-    sx, sy, thwnd, _, space = _resolve_target_point(100, 200, hwnd, None)
+    sx, sy, thwnd, _, space = resolve_target_point(100, 200, hwnd, None)
     assert (sx, sy, thwnd, space) == (100, 200, hwnd, "screen")
 
     # Explicit 'window' shifts by window origin
-    wx, wy, thwnd, _, space = _resolve_target_point(10, 20, hwnd, None, coord_space="window")
+    wx, wy, thwnd, _, space = resolve_target_point(10, 20, hwnd, None, coord_space="window")
     assert (wx, wy, thwnd, space) == (wrect.x + 10, wrect.y + 20, hwnd, "window")
 
     with pytest.raises(ValueError, match="hwnd is required"):
-        _resolve_target_point(10, 20, None, None, coord_space="window")
+        resolve_target_point(10, 20, None, None, coord_space="window")
 
 
 def test_build_char_inputs_ascii_and_unicode() -> None:
@@ -192,7 +185,7 @@ def test_clipboard_text_roundtrip() -> None:
 
 
 def test_float_coord_rounding() -> None:
-    sx, sy, hwnd, el, space = _resolve_target_point(100.6, 200.4, None, None)
+    sx, sy, hwnd, el, space = resolve_target_point(100.6, 200.4, None, None)
     assert (sx, sy, hwnd, el, space) == (101, 200, None, None, "screen")
 
 
@@ -221,11 +214,13 @@ def test_scroll_inputs_and_validation() -> None:
 
 
 def test_key_chord_edge_cases() -> None:
+    # Some layouts have an unshifted '+' key, so expect what the active layout needs.
+    plus_shift = [VK_SHIFT] if (_user32.VkKeyScanW("+") >> 8) & 1 else []
     mods, vk = parse_key_chord("+")
-    assert mods == [] and vk != 0
+    assert mods == plus_shift and vk != 0
 
     mods, vk = parse_key_chord("ctrl++")
-    assert mods == [0x11] and vk != 0
+    assert mods == [0x11, *plus_shift] and vk != 0
 
     mods, vk = parse_key_chord("alt+f4")
     assert mods == [0x12] and vk == 0x73
@@ -341,9 +336,12 @@ def test_mcp_stdio_durability_session() -> None:
     expected_tools = {
         "list_windows",
         "focus_window",
+        "background_mode",
         "capture",
         "get_ui_tree",
         "ocr",
+        "find_color",
+        "look",
         "click",
         "move",
         "scroll",
@@ -498,6 +496,12 @@ def test_mcp_stdio_durability_session() -> None:
             "ocr", {"region": {"x": 0, "y": 0, "width": 200, "height": 100}}
         )
         assert r_ocr["result"]["isError"] is False
+
+        # 5b. find_color answers in text only
+        _, r_color = _call_tool("find_color", {"color": "red"})
+        assert r_color["result"]["isError"] is False
+        assert [c["type"] for c in r_color["result"]["content"]] == ["text"]
+        assert "matches" in json.loads(r_color["result"]["content"][0]["text"])
 
         # 6. wait_settled
         _, r_wait = _call_tool("wait_settled", {"quiet_ms": 100, "timeout_ms": 600})

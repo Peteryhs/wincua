@@ -1,488 +1,535 @@
-"""Screen annotation model and Pillow rendering for the wincua overlay.
+"""Marks the agent draws on the user's screen: what they are, where their labels go, and how they look.
 
-Annotations are plain dicts in screen-absolute physical pixels (same coordinate
-space as every other wincua tool). This module is pure Pillow + stdlib so it can
-be unit-tested without a desktop and imported by overlay.py without cycles.
+An annotation is a plain dict in screen-absolute physical pixels. This module only uses Pillow and the
+standard library, so it can be tested without a desktop. overlay.py puts the result on screen.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Iterable, Sequence
+from functools import lru_cache
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter
 
-KINDS = ("box", "circle", "highlight", "pen", "text")
+from .wake.text import read_dark_theme, render_text_sprite, theme_colors, wrap_text
+
+KINDS = ("box", "circle", "highlight", "arrow", "pen", "text")
+SIDES = ("below", "above", "right", "left")
+
+Color = tuple[int, int, int, int]
+Box = tuple[int, int, int, int]  # x, y, width, height
 
 _NAMED_COLORS: dict[str, tuple[int, int, int]] = {
-    "red": (255, 69, 58),
-    "orange": (255, 149, 0),
-    "yellow": (255, 214, 10),
-    "green": (52, 199, 89),
-    "blue": (30, 144, 255),
-    "cyan": (50, 173, 230),
-    "magenta": (255, 55, 95),
-    "pink": (255, 105, 180),
-    "purple": (175, 82, 222),
+    "green": (11, 136, 83),  # the default, and Wake's own colour
+    "orange": (255, 115, 42),
+    "red": (240, 62, 62),
+    "yellow": (250, 196, 28),
+    "blue": (46, 134, 245),
+    "cyan": (34, 178, 212),
+    "magenta": (226, 60, 150),
+    "pink": (244, 114, 182),
+    "purple": (150, 92, 230),
     "white": (255, 255, 255),
-    "black": (0, 0, 0),
+    "black": (20, 20, 22),
     "gray": (142, 142, 147),
     "grey": (142, 142, 147),
 }
+_HIGHLIGHT_ALPHA = 64
 
-# Default (r, g, b, a) per kind; highlight is translucent like a real marker.
-_DEFAULT_COLORS: dict[str, tuple[int, int, int, int]] = {
-    "box": (30, 144, 255, 255),
-    "circle": (255, 69, 58, 255),
-    "highlight": (255, 214, 10, 110),
-    "pen": (255, 69, 58, 255),
-    "text": (255, 255, 255, 255),
-}
-
-_SS = 3  # supersample factor for shape anti-aliasing
-_PILL_BG = (15, 23, 42, 224)  # default label pill background
-
-# Arrow final segments shorter than this are extended so the head stays visible.
-MIN_ARROW_SEGMENT = 40
-
-# Text label anchors. Grid anchors (tl..br) place the pill's matching point on the
-# target's matching point (a point target is a degenerate zero-size rect).
-# above/below/left/right place the pill adjacent to the target with `padding` gap.
-ANCHORS = ("tl", "tc", "tr", "ml", "mc", "mr", "bl", "bc", "br", "above", "below", "left", "right")
-
-_FONT_CACHE: dict[int, Any] = {}
+# Sizes in units of 1/96 inch, multiplied by the monitor's scaling.
+_LINE_U = 2.5
+_PEN_U = 4.0
+_MARKER_U = 14.0
+_FONT_U = 14.0
+_PADDING_U = {"box": 4.0, "circle": 8.0, "highlight": 2.0}
+_LABEL_GAP_U = 8.0
+_ARROW_GAP_U = 62.0
+_LABEL_WIDTH_U = 300.0
+_LABEL_PAD_X_U = 13.0
+_LABEL_PAD_Y_U = 8.0
+_DOT_U = 7.0
+_BADGE_U = 20.0
+_MARK_GAP_U = 8.0
+_SCREEN_MARGIN_U = 12.0
+_BAR_MARGIN_U = 72.0  # keeps labels off Wake's status bar
+_SHADOW_U = 14.0
+_SS = 3
 
 
-def parse_color(value: Any, default: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    """Parse a color name or '#RRGGBB'/'#RRGGBBAA' into an (r, g, b, a) tuple.
-
-    Named colors and 6-digit hex keep the default's alpha (so a named "yellow"
-    highlight stays translucent); 8-digit hex sets alpha explicitly.
-    """
-    if value is None:
-        return default
-    v = str(value).strip().lower()
-    if not v:
-        return default
-    if v in _NAMED_COLORS:
-        r, g, b = _NAMED_COLORS[v]
-        return (r, g, b, default[3])
-    if v.startswith("#"):
-        h = v[1:]
+def parse_color(value: Any, alpha: int = 255) -> Color:
+    """Parse a colour name, '#RRGGBB', or '#RRGGBBAA'. alpha applies unless the value has its own."""
+    text = str(value or "green").strip().lower()
+    if text in _NAMED_COLORS:
+        return (*_NAMED_COLORS[text], alpha)
+    digits = text.removeprefix("#")
+    if text.startswith("#") and len(digits) in (6, 8):
         try:
-            if len(h) == 6:
-                return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), default[3])
-            if len(h) == 8:
-                return (
-                    int(h[0:2], 16),
-                    int(h[2:4], 16),
-                    int(h[4:6], 16),
-                    int(h[6:8], 16),
-                )
+            channels = tuple(bytes.fromhex(digits))
         except ValueError:
-            pass
+            channels = ()
+        if len(channels) == 4:
+            return channels
+        if len(channels) == 3:
+            return (*channels, alpha)
     names = ", ".join(sorted(_NAMED_COLORS))
     raise ValueError(f"Invalid color {value!r}; use a name ({names}) or '#RRGGBB'/'#RRGGBBAA'")
 
 
-def _load_font(size: int) -> Any:
-    if size in _FONT_CACHE:
-        return _FONT_CACHE[size]
-    font = None
-    for path in (r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\seguisb.ttf"):
-        try:
-            font = ImageFont.truetype(path, size)
-            break
-        except OSError:
-            continue
-    if font is None:
-        font = ImageFont.load_default()
-    _FONT_CACHE[size] = font
-    return font
+def _box(rect: Any) -> Box:
+    if isinstance(rect, dict):
+        return tuple(round(float(rect.get(k) or 0)) for k in ("x", "y", "width", "height"))
+    if hasattr(rect, "width"):
+        return (rect.x, rect.y, rect.width, rect.height)
+    return tuple(rect)
 
 
-def _label_layout(text: str, font_size: int) -> dict[str, int]:
-    """Measure a text label (scale-independent so placement is predictable).
+def _as_rect(box: Box) -> dict[str, int]:
+    return dict(zip(("x", "y", "width", "height"), box))
 
-    Returns pill width/height plus the padding and text-bbox offsets the renderer
-    needs. Padding derives from font_size only, so the same label measures the same
-    on every monitor.
-    """
-    font = _load_font(font_size)
-    pad_x = max(4, round(font_size * 0.5))
-    pad_y = max(3, round(font_size * 0.28))
-    spacing = max(2, round(font_size * 0.18))
-    scratch = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(scratch)
-    bbox = sd.multiline_textbbox((0, 0), text, font=font, spacing=spacing)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    return {
-        "width": tw + pad_x * 2,
-        "height": th + pad_y * 2,
-        "pad_x": pad_x,
-        "pad_y": pad_y,
-        "spacing": spacing,
-        "bbox_x": bbox[0],
-        "bbox_y": bbox[1],
-        "text_w": tw,
-        "text_h": th,
+
+def _grow(box: Box, by: float) -> Box:
+    by = round(by)
+    return (box[0] - by, box[1] - by, box[2] + 2 * by, box[3] + 2 * by)
+
+
+def _overlap(a: Box, b: Box) -> int:
+    w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return max(0, w) * max(0, h)
+
+
+# -- labels ------------------------------------------------------------------
+
+
+@lru_cache(maxsize=128)
+def _text_line(text: str, size_u: float, scale: float, color: tuple[float, float, float]) -> Image.Image:
+    return render_text_sprite(text, size_u=size_u, scale=scale, weight=500, color=color, max_width_u=2000.0)
+
+
+@lru_cache(maxsize=64)
+def _label_layout(text: str, number: int | None, font_px: int, scale: float) -> tuple[tuple[str, ...], int, int, int]:
+    """Return (lines, line height, width, height) of a label in pixels."""
+    size_u = font_px / scale
+    lines = tuple(wrap_text(text, _LABEL_WIDTH_U * max(1.0, size_u / _FONT_U), size_u=size_u, scale=scale, weight=500))
+    sprites = [_text_line(line, size_u, scale, (0.0, 0.0, 0.0)) for line in lines]
+    pad = 2 * max(2, round(2.0 * scale))  # the sprites' own margin
+    line_h = max((sp.height for sp in sprites), default=0) - pad
+    mark = (_BADGE_U if number is not None else _DOT_U) * scale
+    width = 2 * _LABEL_PAD_X_U * scale + mark + _MARK_GAP_U * scale + max((sp.width for sp in sprites), default=0) - pad
+    height = max(line_h * len(lines), mark) + 2 * _LABEL_PAD_Y_U * scale
+    return lines, line_h, round(width), round(height)
+
+
+def _place_label(
+    target: Box, size: tuple[int, int], gap: float, side: str | None, bounds: Box | None, avoid: Sequence[Box],
+    clutter: Callable[[list[Box]], list[float]] | None, scale: float,
+) -> tuple[Box, str]:
+    """Put a label next to target: on the asked side, or where it covers the least. Returns it and the side."""
+    x, y, w, h = target
+    lw, lh = size
+    cx, cy = x + w / 2, y + h / 2
+    spots = {
+        "below": (cx - lw / 2, y + h + gap),
+        "above": (cx - lw / 2, y - lh - gap),
+        "right": (x + w + gap, cy - lh / 2),
+        "left": (x - lw - gap, cy - lh / 2),
     }
+    if bounds is not None:
+        margin = _SCREEN_MARGIN_U * scale
+        x0, y0 = bounds[0] + margin, bounds[1] + margin
+        x1 = max(x0, bounds[0] + bounds[2] - margin - lw)
+        y1 = max(y0, bounds[1] + bounds[3] - _BAR_MARGIN_U * scale - lh)
+        spots = {name: (min(max(px, x0), x1), min(max(py, y0), y1)) for name, (px, py) in spots.items()}
+    boxes = {name: (round(px), round(py), lw, lh) for name, (px, py) in spots.items()}
+    # Pushed back on screen, a label can end up over its own target, which is worst of all.
+    if side is not None and not _overlap(boxes[side], target):
+        return boxes[side], side
+    covers = dict(zip(boxes, clutter(list(boxes.values())))) if clutter is not None else {}
+
+    def cost(name: str) -> float:
+        box = boxes[name]
+        # Text rarely fills more than a sixth of its area, hence the 3.
+        content = 3 * round(covers.get(name, 0.0), 2) * lw * lh
+        return 4 * _overlap(box, target) + sum(_overlap(box, other) for other in avoid) + content
+
+    best = min(boxes, key=cost)
+    return boxes[best], best
 
 
-def measure_label(text: str, font_size: int = 22) -> tuple[int, int]:
-    """Public helper: predicted (width, height) of a text label's box in pixels."""
-    layout = _label_layout(text, font_size)
-    return (layout["width"], layout["height"])
+def _curve(a: tuple[float, float], b: tuple[float, float], bow: float) -> list[tuple[float, float]]:
+    mx, my = (a[0] + b[0]) / 2 - (b[1] - a[1]) * bow, (a[1] + b[1]) / 2 + (b[0] - a[0]) * bow
+    out = []
+    for i in range(25):
+        t = i / 24
+        p, q, r = (1 - t) ** 2, 2 * t * (1 - t), t * t
+        out.append((round(p * a[0] + q * mx + r * b[0], 1), round(p * a[1] + q * my + r * b[1], 1)))
+    return out
 
 
-def resolve_label_position(
-    rect: dict[str, int], anchor: str, pill_w: int, pill_h: int, gap: int
-) -> tuple[int, int]:
-    """Resolve a text label's box top-left (screen px) from a target rect + anchor.
+def _smooth(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """A Catmull-Rom curve through the points, so a few of them already read as a hand-drawn line."""
+    if len(points) < 3:
+        return points
+    ends = [points[0], *points, points[-1]]
+    out = [points[0]]
+    for p0, p1, p2, p3 in zip(ends, ends[1:], ends[2:], ends[3:]):
+        n = max(2, min(24, round(math.dist(p1, p2) / 6)))
+        for i in range(1, n + 1):
+            t = i / n
+            out.append(tuple(
+                0.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t * t + (3 * b - a - 3 * c + d) * t**3)
+                for a, b, c, d in zip(p0, p1, p2, p3)
+            ))
+    return out
 
-    A point target is a rect with width=height=0; grid anchors then place the
-    pill's matching point exactly on (x, y).
-    """
-    x, y = rect["x"], rect["y"]
-    w, h = rect.get("width", 0), rect.get("height", 0)
-    cx, cy = x + w / 2.0, y + h / 2.0
-    right, bottom = x + w, y + h
-    positions = {
-        "tl": (x, y),
-        "tc": (cx - pill_w / 2.0, y),
-        "tr": (right - pill_w, y),
-        "ml": (x, cy - pill_h / 2.0),
-        "mc": (cx - pill_w / 2.0, cy - pill_h / 2.0),
-        "mr": (right - pill_w, cy - pill_h / 2.0),
-        "bl": (x, bottom - pill_h),
-        "bc": (cx - pill_w / 2.0, bottom - pill_h),
-        "br": (right - pill_w, bottom - pill_h),
-        "above": (cx - pill_w / 2.0, y - pill_h - gap),
-        "below": (cx - pill_w / 2.0, bottom + gap),
-        "left": (x - pill_w - gap, cy - pill_h / 2.0),
-        "right": (right + gap, cy - pill_h / 2.0),
-    }
-    if anchor not in positions:
-        raise ValueError(f"Invalid anchor {anchor!r}; expected one of {list(ANCHORS)}")
-    px, py = positions[anchor]
-    return (round(px), round(py))
+
+def _edge_point(box: Box, toward: tuple[float, float], gap: float) -> tuple[float, float]:
+    """Where a line from toward to the middle of box meets the box, stopping gap short of it."""
+    cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
+    dx, dy = toward[0] - cx, toward[1] - cy
+    dist = math.hypot(dx, dy)
+    if dist < 1.0:
+        return cx, cy
+    reach = min(box[2] / 2 / abs(dx) if dx else math.inf, box[3] / 2 / abs(dy) if dy else math.inf) + gap / dist
+    return cx + dx * reach, cy + dy * reach
+
+
+# -- making ------------------------------------------------------------------
 
 
 def make_annotation(
     kind: str,
     *,
-    rect: dict[str, Any] | None = None,
-    points: list[dict[str, Any]] | None = None,
+    rect: Any = None,
+    points: Iterable[Any] | None = None,
     text: str | None = None,
     color: Any = None,
-    thickness: int | None = None,
-    font_size: int | None = None,
-    fill: bool = False,
-    arrow: bool = False,
-    anchor: str | None = None,
-    background: bool | str | None = None,
-    padding: int = 6,
+    number: int | None = None,
+    side: str | None = None,
+    thickness: float | None = None,
+    font_size: float | None = None,
+    scale: float = 1.0,
+    bounds: Any = None,
+    avoid: Sequence[Box] = (),
+    clutter: Callable[[list[Box]], list[float]] | None = None,
+    dark: bool | None = None,
 ) -> dict[str, Any]:
-    """Validate and normalize an annotation dict, applying per-kind defaults.
+    """Validate the request and work out the final geometry, including where the label goes.
 
-    rect: target region {"x", "y", "width", "height"} in screen pixels. For
-    box/circle/highlight it is the outlined/filled region. For text it is the
-    ANCHOR TARGET (a region, or a point when width=height=0); the label's final
-    box is resolved from it via `anchor` and stored back into rect, so the
-    returned annotation's rect is the label's screen bbox.
-    anchor: text placement — grid anchors tl..br, or above/below/left/right
-    (adjacent to a region target with `padding` px gap). Default: "below" for
-    region targets, "tl" for point targets.
-    background: text label background — False/None draws bare text with a
-    contrast outline; True draws the default dark pill; a color name or
-    '#RRGGBB(AA)' draws a custom-colored pill.
-    padding: gap (px) between label and target for above/below/left/right anchors.
+    rect is what to mark, points a path for pen, highlight, or arrow. bounds is the monitor, avoid the
+    areas other annotations take up, and clutter tells how much the app shows in each of some areas (0
+    to 1); all three only affect where a label ends up.
     """
     kind = str(kind).strip().lower()
     if kind not in KINDS:
         raise ValueError(f"Invalid annotation kind {kind!r}; expected one of {list(KINDS)}")
+    if side is not None and side not in SIDES:
+        raise ValueError(f"Invalid side {side!r}; expected one of {list(SIDES)}")
+    text = str(text).strip() if text is not None else ""
+    if kind == "text" and not text:
+        raise ValueError("kind 'text' needs text")
+    path = [tuple(float(v) for v in ((p["x"], p["y"]) if isinstance(p, dict) else p)) for p in points or ()]
+    if path and (kind not in ("pen", "highlight", "arrow") or len(path) < 2 or len(set(path)) < 2):
+        raise ValueError("points draws a pen, highlight, or arrow through at least 2 different {x, y} points")
+    if not path and (kind == "pen" or rect is None):
+        raise ValueError(f"{kind} needs {'points' if kind == 'pen' else 'something to mark'}")
+    target = None if path else _box(rect)
+    if target and kind in ("box", "circle", "highlight") and (target[2] <= 0 or target[3] <= 0):
+        raise ValueError(f"{kind} needs an area; pass width and height, or mark an element")
 
-    norm_points: list[dict[str, int]] | None = None
-    if points is not None:
-        norm_points = [
-            {"x": round(float(p["x"])), "y": round(float(p["y"]))} for p in points
-        ]
-        if len(norm_points) < 2:
-            raise ValueError("points requires at least 2 {x, y} entries")
-
-    # Arrow heads need a minimum final segment or they render as an unreadable blob.
-    if kind == "pen" and arrow and norm_points and len(norm_points) >= 2:
-        p0, p1 = norm_points[-2], norm_points[-1]
-        x0, y0, x1, y1 = p0["x"], p0["y"], p1["x"], p1["y"]
-        dx, dy = x1 - x0, y1 - y0
-        seg = math.hypot(dx, dy)
-        if seg == 0:
-            raise ValueError("arrow requires a non-zero final segment")
-        if seg < MIN_ARROW_SEGMENT:
-            ux, uy = dx / seg, dy / seg
-            norm_points = list(norm_points)
-            norm_points[-1] = {
-                "x": round(x0 + ux * MIN_ARROW_SEGMENT),
-                "y": round(y0 + uy * MIN_ARROW_SEGMENT),
-            }
-
-    norm_rect: dict[str, int] | None = None
-    if rect is not None:
-        rx, ry = round(float(rect["x"])), round(float(rect["y"]))
-        rw = round(float(rect.get("width", 0) or 0))
-        rh = round(float(rect.get("height", 0) or 0))
-        needs_area = kind in ("box", "circle") or (kind == "highlight" and norm_points is None)
-        if needs_area and (rw <= 0 or rh <= 0):
-            raise ValueError(f"{kind} requires a rect with positive width/height")
-        norm_rect = {"x": rx, "y": ry, "width": max(0, rw), "height": max(0, rh)}
-
-    if kind in ("box", "circle") and norm_rect is None:
-        raise ValueError(f"{kind} requires rect (x/y/width/height or element_id)")
-    if kind == "highlight" and norm_rect is None and norm_points is None:
-        raise ValueError("highlight requires rect (region fill) or points (marker stroke)")
-    if kind == "pen" and norm_points is None:
-        raise ValueError("pen requires points (at least 2 {x, y} entries)")
-    if kind == "text":
-        if not text or not str(text).strip():
-            raise ValueError("text annotation requires non-empty text")
-        if norm_rect is None:
-            raise ValueError("text annotation requires an x/y position (or element_id)")
-    if kind not in ("pen", "highlight"):
-        norm_points = None  # points are only meaningful for pen/highlight strokes
-
-    rgba = parse_color(color, _DEFAULT_COLORS[kind])
-    if thickness is None:
-        thickness = 18 if (kind == "highlight" and norm_points is not None) else 4
-    thickness = max(1, min(64, int(thickness)))
-    if font_size is None:
-        font_size = 22
-    font_size = max(8, min(200, int(font_size)))
-
+    limits = _box(bounds) if bounds is not None else None
+    default_line = {"pen": _PEN_U, "arrow": _PEN_U, "highlight": _MARKER_U}.get(kind, _LINE_U) * scale
+    font_px = max(8, min(200, round(font_size if font_size is not None else _FONT_U * scale)))
     annot: dict[str, Any] = {
         "kind": kind,
-        "color": [rgba[0], rgba[1], rgba[2], rgba[3]],
-        "thickness": thickness,
-        "fill": bool(fill),
-        "arrow": bool(arrow),
+        "color": list(parse_color(color, _HIGHLIGHT_ALPHA if kind == "highlight" else 255)),
+        "thickness": max(1, min(64, round(thickness if thickness is not None else default_line))),
+        "scale": scale,
+        "dark": read_dark_theme() if dark is None else dark,
     }
-    if norm_rect is not None:
-        annot["rect"] = norm_rect
-    if norm_points is not None:
-        annot["points"] = norm_points
+    if number is not None:
+        annot["number"] = int(number)
+    size = None
+    if text:
+        annot["text"], annot["font_size"] = text, font_px
+        _, _, width, height = _label_layout(text, annot.get("number"), font_px, scale)
+        size = (width, height)
 
-    if kind == "text":
-        annot["text"] = str(text)
-        annot["font_size"] = font_size
-        if background is None or background is False:
-            annot["background"] = False
-        elif background is True:
-            annot["background"] = True
-        else:
-            annot["background"] = list(parse_color(background, _PILL_BG))
-        is_region = norm_rect["width"] > 0 or norm_rect["height"] > 0
-        resolved_anchor = str(anchor or ("below" if is_region else "tl")).strip().lower()
-        if resolved_anchor not in ANCHORS:
-            raise ValueError(f"Invalid anchor {anchor!r}; expected one of {list(ANCHORS)}")
-        layout = _label_layout(str(text), font_size)
-        gap = max(4, int(padding))
-        px, py = resolve_label_position(norm_rect, resolved_anchor, layout["width"], layout["height"], gap)
-        # rect becomes the label's resolved screen bbox (top-left + pill size).
-        annot["rect"] = {"x": px, "y": py, "width": layout["width"], "height": layout["height"]}
-        annot["anchor"] = resolved_anchor
+    if target is not None and kind in _PADDING_U:
+        target = _grow(target, _PADDING_U[kind] * scale)
+        annot["rect"] = _as_rect(target)
+    if path:
+        annot["points"] = path
+
+    if kind == "arrow" and not path:
+        gap = _ARROW_GAP_U * scale
+        label, placed = _place_label(target, size or (1, 1), gap, side, limits, avoid, clutter if size else None, scale)
+        start = _edge_point(label, (target[0] + target[2] / 2, target[1] + target[3] / 2), 4.0 * scale if size else 0.0)
+        annot["points"] = _curve(start, _edge_point(target, start, 5.0 * scale), 0.12)
+        if size:
+            annot["label_rect"], annot["_side"] = _as_rect(label), placed
+    elif size and kind == "text" and target[2] <= 0 and target[3] <= 0 and side is None:
+        x, y = target[:2]
+        if limits is not None:
+            x = min(max(x, limits[0]), max(limits[0], limits[0] + limits[2] - size[0]))
+            y = min(max(y, limits[1]), max(limits[1], limits[1] + limits[3] - size[1]))
+        annot["label_rect"] = _as_rect((x, y, *size))
+    elif size:
+        near = target or (*(round(v) for v in path[0]), 0, 0)
+        label, placed = _place_label(near, size, _LABEL_GAP_U * scale, side, limits, avoid, clutter, scale)
+        annot["label_rect"], annot["_side"] = _as_rect(label), placed
     return annot
 
 
-def _rgba(annot: dict[str, Any]) -> tuple[int, int, int, int]:
-    c = annot.get("color") or [255, 255, 255, 255]
-    a = int(c[3]) if len(c) > 3 else 255
-    return (int(c[0]), int(c[1]), int(c[2]), a)
+def occupied(annot: dict[str, Any]) -> list[Box]:
+    """Areas a new label should stay out of."""
+    return [_box(annot[k]) for k in ("rect", "label_rect") if k in annot]
 
 
-def _draw_stroke(
-    draw: ImageDraw.ImageDraw,
-    points: list[dict[str, int]],
-    tx: Any,
-    color: tuple[int, int, int, int],
-    width: int,
-    arrow: bool,
-) -> None:
-    pts = [tx(p["x"], p["y"]) for p in points]
-    if len(pts) < 2:
-        return
-    draw.line(pts, fill=color, width=width, joint="curve")
-    rad = width / 2.0
-    for cx, cy in (pts[0], pts[-1]):  # round caps
-        draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=color)
-    if arrow:
-        (x0, y0), (x1, y1) = pts[-2], pts[-1]
-        seg = math.hypot(x1 - x0, y1 - y0)
-        ang = math.atan2(y1 - y0, x1 - x0)
-        # Head sized to the segment so short arrows still read as arrows.
-        alen = min(width * 2.2 + 6 * _SS, max(seg * 0.5, 6 * _SS))
-        for delta in (math.radians(150), math.radians(-150)):
-            ax = x1 + alen * math.cos(ang + delta)
-            ay = y1 + alen * math.sin(ang + delta)
-            draw.line((x1, y1, ax, ay), fill=color, width=width)
+def bounds_of(annot: dict[str, Any]) -> Box:
+    """Everything the annotation paints, including shadows."""
+    xs, ys = [], []
+    for x, y, w, h in occupied(annot):
+        xs += [x, x + w]
+        ys += [y, y + h]
+    for x, y in annot.get("points", ()):
+        xs.append(x)
+        ys.append(y)
+    if "number" in annot and "label_rect" not in annot:
+        x, y = _box(annot["rect"])[:2] if annot.get("rect") else annot["points"][0]
+        reach = (_BADGE_U / 2 + 1.5) * annot["scale"]
+        xs += [x - reach, x + reach]
+        ys += [y - reach, y + reach]
+    pad = 3 * annot["thickness"] + _SHADOW_U * annot["scale"]
+    x0, y0 = math.floor(min(xs) - pad), math.floor(min(ys) - pad)
+    return (x0, y0, math.ceil(max(xs) + pad) - x0, math.ceil(max(ys) + pad) - y0)
 
 
-def _render_shape_layer(
-    annot: dict[str, Any],
-    origin_x: int,
-    origin_y: int,
-    mon_w: int,
-    mon_h: int,
-    scale: float,
-) -> tuple[Image.Image, int, int] | None:
-    """Render one shape annotation into its own supersampled layer (monitor-local)."""
-    kind = annot.get("kind")
-    r, g, b, al = _rgba(annot)
-    thickness = max(1, int(annot.get("thickness") or 4))
-    pad = thickness * 2 + 12
+def shifted(annot: dict[str, Any], dx: int, dy: int) -> dict[str, Any]:
+    """The same annotation after its window moved."""
+    out = dict(annot)
+    for key in ("rect", "label_rect"):
+        if key in out:
+            out[key] = {**out[key], "x": out[key]["x"] + dx, "y": out[key]["y"] + dy}
+    if "points" in out:
+        out["points"] = [(x + dx, y + dy) for x, y in out["points"]]
+    target = out.get("_target")
+    if target:
+        target = dict(target)
+        if target.get("rect"):
+            target["rect"] = {**target["rect"], "x": target["rect"]["x"] + dx, "y": target["rect"]["y"] + dy}
+        if target.get("points"):
+            target["points"] = [(x + dx, y + dy) for x, y in target["points"]]
+        out["_target"] = target
+    return out
 
-    if annot.get("points"):
-        xs = [p["x"] for p in annot["points"]]
-        ys = [p["y"] for p in annot["points"]]
-        gx0, gy0, gx1, gy1 = min(xs), min(ys), max(xs), max(ys)
-    elif annot.get("rect"):
-        rc = annot["rect"]
-        gx0, gy0 = rc["x"], rc["y"]
-        gx1, gy1 = rc["x"] + rc["width"], rc["y"] + rc["height"]
+
+def summary(annot: dict[str, Any]) -> dict[str, Any]:
+    """What the agent gets to see."""
+    out = {k: annot[k] for k in ("id", "kind", "text", "number", "rect", "label_rect") if k in annot}
+    if annot.get("_hidden"):
+        out["visible"] = False
+        out["note"] = "Its window is covered or minimized; the mark shows again when the window does."
+    return out
+
+
+# -- drawing -----------------------------------------------------------------
+
+
+def _paste(base: Image.Image, layer: Image.Image, x: int, y: int) -> None:
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(base.width, x + layer.width), min(base.height, y + layer.height)
+    if x1 > x0 and y1 > y0:
+        base.alpha_composite(layer.crop((x0 - x, y0 - y, x1 - x, y1 - y)), (x0, y0))
+
+
+def _stamp(base: Image.Image, mask: Image.Image, x: int, y: int, color: Color) -> None:
+    if color[3] < 255:
+        mask = mask.point([v * color[3] // 255 for v in range(256)])
+    layer = Image.new("RGBA", mask.size, (*color[:3], 0))
+    layer.putalpha(mask)
+    _paste(base, layer, x, y)
+
+
+def _shadow(base: Image.Image, mask: Image.Image, x: int, y: int, scale: float, alpha: int) -> None:
+    """A soft shadow under mask, blurred at a quarter of the size because nobody can tell."""
+    pad = round(_SHADOW_U * scale) // 4 * 4
+    wide = Image.new("L", (mask.width + 2 * pad, mask.height + 2 * pad), 0)
+    wide.paste(mask, (pad, pad))
+    small = wide.reduce(4).filter(ImageFilter.GaussianBlur(1.1 * scale))
+    soft = small.resize(wide.size, Image.Resampling.BILINEAR)
+    _stamp(base, soft, x - pad, y - pad + round(1.5 * scale), (0, 0, 0, alpha))
+
+
+def _rounded(width: int, height: int, radius: int) -> Image.Image:
+    """Filled rounded rectangle. Only the corners are supersampled, so size hardly matters."""
+    mask = Image.new("L", (max(1, width), max(1, height)), 255)
+    r = min(radius, width // 2, height // 2)
+    if r > 0:
+        corner = Image.new("L", (r * 4, r * 4), 0)
+        ImageDraw.Draw(corner).ellipse((0, 0, r * 8 - 1, r * 8 - 1), fill=255)
+        corner = corner.resize((r, r), Image.Resampling.BOX)
+        flipped = corner.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        mask.paste(corner, (0, 0))
+        mask.paste(flipped, (width - r, 0))
+        mask.paste(corner.transpose(Image.Transpose.FLIP_TOP_BOTTOM), (0, height - r))
+        mask.paste(flipped.transpose(Image.Transpose.FLIP_TOP_BOTTOM), (width - r, height - r))
+    return mask
+
+
+def _ellipse(width: int, height: int) -> Image.Image:
+    mask = Image.new("L", (width * _SS, height * _SS), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, width * _SS - 1, height * _SS - 1), fill=255)
+    return mask.resize((width, height), Image.Resampling.BOX)
+
+
+def _draw_outline(base: Image.Image, annot: dict[str, Any], x: int, y: int) -> None:
+    _, _, w, h = _box(annot["rect"])
+    line, scale = annot["thickness"], annot["scale"]
+    inner = (w - 2 * line, h - 2 * line)
+    if annot["kind"] == "circle":
+        mask = _ellipse(w, h)
+        hole = _ellipse(*inner) if min(inner) > 0 else None
     else:
-        return None
+        radius = min(round(8.0 * scale), min(w, h) // 3)
+        mask = _rounded(w, h, radius)
+        hole = _rounded(*inner, max(1, radius - line)) if min(inner) > 0 else None
+    if hole is not None:
+        mask.paste(0, (line, line), hole)
+    _shadow(base, mask, x, y, scale, 48)
+    _stamp(base, mask, x, y, tuple(annot["color"]))
 
-    # Clamp the layer to the monitor so off-screen annotations cost nothing.
-    lx0 = max(0, math.floor(gx0 - origin_x - pad))
-    ly0 = max(0, math.floor(gy0 - origin_y - pad))
-    lx1 = min(mon_w, math.ceil(gx1 - origin_x + pad))
-    ly1 = min(mon_h, math.ceil(gy1 - origin_y + pad))
-    if lx1 <= lx0 or ly1 <= ly0:
-        return None
-    bw, bh = lx1 - lx0, ly1 - ly0
 
-    hi = Image.new("RGBA", (bw * _SS, bh * _SS), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(hi, "RGBA")
+def _stroke_mask(
+    path: list[tuple[float, float]], widths: list[float], head: list[tuple[float, float]] | None,
+    grow: float, size: tuple[int, int],
+) -> Image.Image:
+    ss = 4
+    mask = Image.new("L", (size[0] * ss, size[1] * ss), 0)
+    draw = ImageDraw.Draw(mask)
+    pts = [(x * ss, y * ss) for x, y in path]
+    radii = [(w / 2 + grow) * ss for w in widths]
+    left, right = [], []
+    for i, ((x, y), r) in enumerate(zip(pts, radii)):
+        (ax, ay), (bx, by) = pts[max(0, i - 1)], pts[min(len(pts) - 1, i + 1)]
+        dist = math.hypot(bx - ax, by - ay) or 1.0
+        nx, ny = -(by - ay) / dist * r, (bx - ax) / dist * r
+        left.append((round(x + nx), round(y + ny)))
+        right.append((round(x - nx), round(y - ny)))
+        joint = r - 0.5  # rounds corners and ends without showing along the edge
+        draw.ellipse((x - joint, y - joint, x + joint, y + joint), fill=255)
+    for quad in zip(left, left[1:], right[1:], right):
+        draw.polygon(quad, fill=255)
+    if head:
+        tips = [(x * ss, y * ss) for x, y in head]
+        draw.polygon(tips, fill=255)
+        r = (widths[-1] * 0.28 + grow) * ss
+        for a, b in zip(tips, tips[1:] + tips[:1]):
+            draw.line((a, b), fill=255, width=max(1, round(2 * r)))
+            draw.ellipse((a[0] - r, a[1] - r, a[0] + r, a[1] + r), fill=255)
+    return mask.resize(size, Image.Resampling.BOX)
 
-    def _tx(sx: float, sy: float) -> tuple[float, float]:
-        return ((sx - origin_x - lx0) * _SS, (sy - origin_y - ly0) * _SS)
 
-    w = max(1, round(thickness * _SS))
-    if kind in ("box", "circle", "highlight") and annot.get("rect") and not annot.get("points"):
-        x0, y0 = _tx(gx0, gy0)
-        x1, y1 = _tx(gx1, gy1)
-        if kind == "circle":
-            if annot.get("fill"):
-                draw.ellipse((x0, y0, x1, y1), fill=(r, g, b, min(al, 60)))
-            draw.ellipse((x0, y0, x1, y1), outline=(r, g, b, al), width=w)
-        else:
-            radius = round((8 if kind == "box" else 6) * scale * _SS)
-            radius = max(0, min(radius, round((x1 - x0) / 2), round((y1 - y0) / 2)))
-            if kind == "highlight":
-                draw.rounded_rectangle((x0, y0, x1, y1), radius=radius, fill=(r, g, b, al))
-            else:
-                if annot.get("fill"):
-                    draw.rounded_rectangle((x0, y0, x1, y1), radius=radius, fill=(r, g, b, min(al, 60)))
-                draw.rounded_rectangle((x0, y0, x1, y1), radius=radius, outline=(r, g, b, al), width=w)
-    elif kind in ("pen", "highlight") and annot.get("points"):
-        _draw_stroke(draw, annot["points"], _tx, (r, g, b, al), w, arrow=bool(annot.get("arrow")) and kind == "pen")
+def _draw_stroke(base: Image.Image, annot: dict[str, Any], ox: int, oy: int) -> None:
+    line, scale = annot["thickness"], annot["scale"]
+    x0, y0, w, h = bounds_of({k: v for k, v in annot.items() if k not in ("rect", "label_rect")})
+    path = [(x - x0, y - y0) for x, y in annot["points"]]
+    if annot["kind"] == "pen":
+        path = _smooth(path)
+    color = tuple(annot["color"])
+    head = None
+    widths = [float(line)] * len(path)
+    if annot["kind"] == "arrow":
+        tip = path[-1]
+        length = max(3.4 * line, 11.0 * scale)
+        while len(path) > 2 and math.dist(path[-2], tip) < length * 0.8:
+            path.pop(-2)
+        back = path[-2]
+        dist = max(1.0, math.dist(back, tip))
+        ux, uy = (tip[0] - back[0]) / dist, (tip[1] - back[1]) / dist
+        bx, by = tip[0] - ux * length, tip[1] - uy * length
+        half = length * 0.52
+        head = [tip, (bx - uy * half, by + ux * half), (bx + uy * half, by - ux * half)]
+        path[-1] = (tip[0] - ux * length * 0.8, tip[1] - uy * length * 0.8)
+        widths = [line * (0.5 + 0.5 * i / max(1, len(path) - 1)) for i in range(len(path))]
+    mask = _stroke_mask(path, widths, head, 0.0, (w, h))
+    if annot["kind"] != "highlight":
+        rim = _stroke_mask(path, widths, head, 1.25 * scale, (w, h))
+        _shadow(base, rim, x0 - ox, y0 - oy, scale, 80)
+        _stamp(base, rim, x0 - ox, y0 - oy, (255, 255, 255, 240))
+    _stamp(base, mask, x0 - ox, y0 - oy, color)
+
+
+def _draw_badge(base: Image.Image, cx: float, cy: float, annot: dict[str, Any], rim: bool) -> None:
+    scale = annot["scale"]
+    size = round(_BADGE_U * scale)
+    x, y = round(cx - size / 2), round(cy - size / 2)
+    r, g, b = annot["color"][:3]
+    if rim:
+        edge = round(1.5 * scale)
+        disc = _ellipse(size + 2 * edge, size + 2 * edge)
+        _shadow(base, disc, x - edge, y - edge, scale, 90)
+        _stamp(base, disc, x - edge, y - edge, (255, 255, 255, 255))
+    _stamp(base, _ellipse(size, size), x, y, (r, g, b, 255))
+    ink = (0.08, 0.05, 0.03) if 0.299 * r + 0.587 * g + 0.114 * b > 130 else (1.0, 1.0, 1.0)
+    text = str(annot["number"])
+    digits = render_text_sprite(text, size_u=12.0 if len(text) < 3 else 9.0, scale=scale, weight=700, color=ink)
+    left, top, right, bottom = digits.getbbox()
+    _paste(base, digits, round(cx - (left + right) / 2), round(cy - (top + bottom) / 2))
+
+
+def _draw_label(base: Image.Image, annot: dict[str, Any], x: int, y: int) -> None:
+    scale, font_px = annot["scale"], annot["font_size"]
+    theme = theme_colors(annot["dark"])
+    lines, line_h, w, h = _label_layout(annot["text"], annot.get("number"), font_px, scale)
+    radius = min(h // 2, round(18.0 * scale))
+    mask = _rounded(w, h, radius)
+    _shadow(base, mask, x, y, scale, 110)
+    _stamp(base, mask, x, y, (*(round(c * 255) for c in theme.panel), 255))
+    edge = max(1, round(scale))
+    rim = mask.copy()
+    rim.paste(0, (edge, edge), _rounded(w - 2 * edge, h - 2 * edge, max(1, radius - edge)))
+    r, g, b, a = (round(c * 255) for c in theme.border)
+    _stamp(base, rim, x, y, (r, g, b, a))
+
+    pad_x, pad_y = _LABEL_PAD_X_U * scale, (h - line_h * len(lines)) / 2
+    mark = (_BADGE_U if "number" in annot else _DOT_U) * scale
+    first_line = y + pad_y + line_h / 2
+    if "number" in annot:
+        _draw_badge(base, x + pad_x + mark / 2 - 3.0 * scale, first_line, annot, rim=False)
     else:
-        return None
-
-    small = hi.resize((bw, bh), Image.Resampling.LANCZOS)
-    return small, lx0, ly0
-
-
-def _render_text_layer(
-    annot: dict[str, Any],
-    origin_x: int,
-    origin_y: int,
-) -> tuple[Image.Image, int, int] | None:
-    """Render a text label into its own layer at its resolved box position.
-
-    background=False draws bare text with a contrast outline (readable on any
-    background without a pill); True draws the default dark pill; an [r,g,b,a]
-    list draws a custom-colored pill.
-    """
-    text = str(annot.get("text") or "")
-    rect = annot.get("rect")
-    if not text or not rect:
-        return None
-    font_size = max(8, int(annot.get("font_size") or 22))
-    layout = _label_layout(text, font_size)
-    pw, ph = layout["width"], layout["height"]
-    font = _load_font(font_size)
-    r, g, b, al = _rgba(annot)
-    background = annot.get("background", False)
-
-    layer = Image.new("RGBA", (max(1, pw), max(1, ph)), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer, "RGBA")
-
-    stroke_w = 0
-    stroke_fill = None
-    if background:
-        if background is True:
-            pill = _PILL_BG
-        elif isinstance(background, (list, tuple)) and len(background) >= 3:
-            pill = (int(background[0]), int(background[1]), int(background[2]),
-                    int(background[3]) if len(background) > 3 else 224)
-        else:
-            pill = _PILL_BG
-        radius = max(4, round(ph * 0.3))
-        draw.rounded_rectangle((0, 0, pw - 1, ph - 1), radius=radius, fill=pill)
-    else:
-        lum = 0.299 * r + 0.587 * g + 0.114 * b
-        stroke_w = max(1, round(font_size / 14))
-        stroke_fill = (0, 0, 0, 220) if lum > 140 else (255, 255, 255, 220)
-
-    draw.multiline_text(
-        (layout["pad_x"] - layout["bbox_x"], layout["pad_y"] - layout["bbox_y"]),
-        text,
-        font=font,
-        fill=(r, g, b, al),
-        spacing=layout["spacing"],
-        stroke_width=stroke_w,
-        stroke_fill=stroke_fill,
-    )
-    return layer, rect["x"] - origin_x, rect["y"] - origin_y
-
-
-def _composite_clipped(base: Image.Image, layer: Image.Image, lx: int, ly: int) -> None:
-    """Alpha-composite a layer onto base, cropping to the overlapping region."""
-    bw, bh = base.size
-    lw, lh = layer.size
-    x0, y0 = max(0, lx), max(0, ly)
-    x1, y1 = min(bw, lx + lw), min(bh, ly + lh)
-    if x1 <= x0 or y1 <= y0:
-        return
-    if (x0, y0, x1, y1) != (lx, ly, lx + lw, ly + lh):
-        layer = layer.crop((x0 - lx, y0 - ly, x1 - lx, y1 - ly))
-    base.alpha_composite(layer, (x0, y0))
+        size = round(mark)
+        _stamp(base, _ellipse(size, size), round(x + pad_x), round(first_line - size / 2), (*annot["color"][:3], 255))
+    margin = max(2, round(2.0 * scale))
+    text_x = round(x + pad_x + mark + _MARK_GAP_U * scale) - margin
+    for i, line in enumerate(lines):
+        _paste(base, _text_line(line, font_px / scale, scale, theme.primary), text_x, round(y + pad_y + i * line_h) - margin)
 
 
 def render_annotations_rgba(
-    width: int,
-    height: int,
-    origin_x: int,
-    origin_y: int,
-    annotations: list[dict[str, Any]],
+    width: int, height: int, origin_x: int, origin_y: int, annotations: list[dict[str, Any]]
 ) -> Image.Image:
-    """Render annotations (screen-absolute coords) onto a transparent monitor-local RGBA image.
-
-    Each annotation is rendered into its own layer and source-over composited, so
-    translucent shapes blend correctly where they overlap. Shapes are drawn at 3x
-    and downscaled for anti-aliasing; text uses font anti-aliasing at 1x.
-    """
-    width, height = int(width), int(height)
-    base = Image.new("RGBA", (max(1, width), max(1, height)), (0, 0, 0, 0))
-    if not annotations or width <= 0 or height <= 0:
-        return base
-    scale = max(1.0, min(2.0, min(width, height) / 1080.0))
-    for annot in annotations:
-        if annot.get("kind") == "text":
-            rendered = _render_text_layer(annot, origin_x, origin_y)
-        else:
-            rendered = _render_shape_layer(annot, origin_x, origin_y, width, height, scale)
-        if rendered is None:
-            continue
-        layer, lx, ly = rendered
-        _composite_clipped(base, layer, int(lx), int(ly))
+    """Draw the part of the annotations inside a screen area on a transparent image. Labels go on top."""
+    base = Image.new("RGBA", (max(1, int(width)), max(1, int(height))), (0, 0, 0, 0))
+    area = (origin_x, origin_y, width, height)
+    seen = [a for a in annotations if _overlap(bounds_of(a), area) > 0]
+    for annot in seen:
+        if annot.get("points"):
+            _draw_stroke(base, annot, origin_x, origin_y)
+        elif annot.get("rect"):
+            x, y, w, h = _box(annot["rect"])
+            if annot["kind"] == "highlight":
+                radius = min(round(4.0 * annot["scale"]), h // 3)
+                _stamp(base, _rounded(w, h, radius), x - origin_x, y - origin_y, tuple(annot["color"]))
+            else:
+                _draw_outline(base, annot, x - origin_x, y - origin_y)
+    for annot in seen:
+        if annot.get("label_rect"):
+            x, y, _, _ = _box(annot["label_rect"])
+            _draw_label(base, annot, x - origin_x, y - origin_y)
+        elif "number" in annot:
+            x, y = _box(annot["rect"])[:2] if annot.get("rect") else annot["points"][0]
+            _draw_badge(base, x - origin_x, y - origin_y, annot, rim=True)
     return base

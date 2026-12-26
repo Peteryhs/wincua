@@ -15,6 +15,7 @@ import urllib.request
 
 import uvicorn
 
+from wincua.oauth import _digest
 from wincua.http_server import build_oauth_http_app, call_http_tool, list_http_tools
 from wincua.server import mcp
 
@@ -205,7 +206,7 @@ def test_oauth_full_pkce_flow_rotation_and_revocation() -> None:
 
         # 9. /mcp works with OAuth access token
         tools = list_http_tools(f"{base}/mcp", at1)
-        assert len(tools) == 13
+        assert len(tools) == 16
         res_ok = call_http_tool(f"{base}/mcp", at1, "list_windows", {})
         assert res_ok["isError"] is False
 
@@ -491,7 +492,7 @@ def test_oauth_expired_access_token_preserves_refresh_token() -> None:
         at1, rt1 = toks["access_token"], toks["refresh_token"]
 
         # Expire access token only; refresh token must still work
-        provider._access_tokens[at1].expires_at = int(time.time()) - 1
+        provider._access_tokens[_digest(at1)].expires_at = int(time.time()) - 1
         st, _, _ = _req(
             f"{base}/mcp",
             method="POST",
@@ -516,13 +517,13 @@ def test_oauth_expired_access_token_preserves_refresh_token() -> None:
         assert st == 200, body.decode()
         at2 = json.loads(body)["access_token"]
         tools = list_http_tools(f"{base}/mcp", at2)
-        assert len(tools) == 13
+        assert len(tools) == 16
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
 
 
-def test_oauth_persists_clients_not_tokens(tmp_path) -> None:
+def test_oauth_persists_clients_and_hashed_logins(tmp_path) -> None:
     import asyncio
     from wincua.oauth import HardenedOAuthProvider
     from mcp.shared.auth import OAuthClientInformationFull
@@ -543,13 +544,12 @@ def test_oauth_persists_clients_not_tokens(tmp_path) -> None:
     asyncio.run(p1.register_client(client))
     assert clients_file.exists()
 
-    # Issue a token in memory only
     tok = p1._issue_tokens_locked("client-persist-1", [], "https://example.ts.net/mcp")
-    raw_disk = clients_file.read_text(encoding="utf-8")
+    raw_disk = clients_file.read_text(encoding="utf-8") + (tmp_path / "oauth_tokens.json").read_text(encoding="utf-8")
     assert tok.access_token not in raw_disk
     assert (tok.refresh_token or "") not in raw_disk
 
-    # New provider instance reloads client registration but rejects old access token
+    # New provider instance reloads both the registration and the login
     p2 = HardenedOAuthProvider(
         issuer_url="https://example.ts.net",
         resource_server_url="https://example.ts.net/mcp",
@@ -558,7 +558,7 @@ def test_oauth_persists_clients_not_tokens(tmp_path) -> None:
     )
     loaded = asyncio.run(p2.get_client("client-persist-1"))
     assert loaded is not None and loaded.client_id == "client-persist-1"
-    assert asyncio.run(p2.load_access_token(tok.access_token)) is None
+    assert asyncio.run(p2.load_access_token(tok.access_token)) is not None
 
     # reopen_pairing unlocks and rotates secret without clearing existing active tokens
     p2._locked = True
@@ -624,3 +624,145 @@ def test_oauth_reopen_pairing_keeps_open_pair_page_valid() -> None:
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+
+
+def _pair_like_gemini(base: str, provider) -> tuple[dict[str, str], dict[str, str]]:
+    """Register with a client secret, as Google does, and pair. Returns (credentials, tokens)."""
+    form_type = {"Content-Type": "application/x-www-form-urlencoded"}
+    st, _, body = _req(
+        f"{base}/register",
+        method="POST",
+        data=json.dumps(
+            {
+                "client_name": "Google",
+                "redirect_uris": ["http://127.0.0.1/cb"],
+                "token_endpoint_auth_method": "client_secret_post",
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert st == 201, body.decode()
+    creds = {k: json.loads(body)[k] for k in ("client_id", "client_secret")}
+    verifier, challenge = _pkce_pair()
+    qs = urllib.parse.urlencode(
+        {
+            "client_id": creds["client_id"],
+            "redirect_uri": "http://127.0.0.1/cb",
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+    )
+    _, hdrs, _ = _req(f"{base}/authorize?{qs}")
+    _, _, body = _req(hdrs["location"])
+    fields = dict(re.findall(r'name="(id|csrf)" value="([^"]+)"', body.decode()))
+    form = urllib.parse.urlencode({**fields, "secret": provider.pairing_secret}).encode()
+    _, hdrs, _ = _req(f"{base}/pair", method="POST", data=form, headers=form_type)
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(hdrs["location"]).query)["code"][0]
+    form = urllib.parse.urlencode(
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "http://127.0.0.1/cb",
+            "code_verifier": verifier,
+            **creds,
+        }
+    ).encode()
+    st, _, body = _req(f"{base}/token", method="POST", data=form, headers=form_type)
+    assert st == 200, body.decode()
+    return creds, json.loads(body)
+
+
+def test_gemini_stays_paired_across_restarts_and_repeated_refreshes(tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from wincua.tray import _ServerController
+
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+
+    def controller() -> _ServerController:
+        return _ServerController(public_url=base, port=port, manage_funnel=False, clients_path=tmp_path / "clients.json")
+
+    def refresh(_: int = 0) -> tuple[int, dict[str, str]]:
+        form = urllib.parse.urlencode(
+            {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], **creds}
+        ).encode()
+        st, _, body = _req(
+            f"{base}/token",
+            method="POST",
+            data=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        return st, json.loads(body)
+
+    ctrl = controller()
+    assert ctrl.start()[0]
+    try:
+        creds, tokens = _pair_like_gemini(base, ctrl.provider)
+        assert ctrl.status_text() == "Paired"
+    finally:
+        ctrl.stop()
+
+    ctrl = controller()
+    assert ctrl.start()[0]
+    try:
+        assert ctrl.provider.has_login
+        assert list_http_tools(f"{base}/mcp", tokens["access_token"])
+
+        # Refreshes at once, or repeated after a lost reply, all succeed with the same refresh token.
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(refresh, range(4)))
+        assert [st for st, _ in results] == [200] * 4
+        assert {r["refresh_token"] for _, r in results} == {tokens["refresh_token"]}
+        for access in [tokens["access_token"], *(r["access_token"] for _, r in results)]:
+            assert list_http_tools(f"{base}/mcp", access)
+
+        assert ctrl.provider.sign_out_all() == 1
+        assert refresh()[0] == 400
+    finally:
+        ctrl.stop()
+
+    ctrl = controller()
+    assert ctrl.start()[0]
+    try:
+        assert not ctrl.provider.has_login
+        assert refresh()[0] == 400
+    finally:
+        ctrl.stop()
+
+
+def test_registering_again_keeps_the_login_in_use(tmp_path) -> None:
+    import asyncio
+
+    from mcp.shared.auth import OAuthClientInformationFull
+    from wincua.oauth import HardenedOAuthProvider
+
+    def register(name: str) -> None:
+        asyncio.run(
+            provider.register_client(
+                OAuthClientInformationFull(
+                    client_id=name, redirect_uris=["https://oauth-redirect.googleusercontent.com/r/test"]
+                )
+            )
+        )
+
+    provider = HardenedOAuthProvider(
+        "https://example.ts.net", "https://example.ts.net/mcp", max_registrations=2, clients_path=tmp_path / "c.json"
+    )
+    register("in-use")
+    token = provider._issue_tokens_locked("in-use", [], None)
+    register("unused")
+    register("new")
+    assert set(provider._clients) == {"in-use", "new"}
+    assert asyncio.run(provider.load_access_token(token.access_token)) is not None
+
+
+def test_unreadable_saved_logins_do_not_stop_startup(tmp_path) -> None:
+    from wincua.oauth import HardenedOAuthProvider
+
+    (tmp_path / "oauth_tokens.json").write_text('{"refresh": 3', encoding="utf-8")
+    provider = HardenedOAuthProvider(
+        "https://example.ts.net", "https://example.ts.net/mcp", clients_path=tmp_path / "c.json"
+    )
+    assert not provider.has_login and provider.is_pairing_open

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
@@ -27,12 +28,42 @@ from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOption
 from mcp.server.transport_security import TransportSecuritySettings
 
 
+_MAX_DRAIN_BYTES = 1024 * 1024
+_DRAIN_TIMEOUT_S = 5.0
+_SESSION_IDLE_TIMEOUT_S = 24 * 3600.0
+
+
+async def _drain_body(receive: Any) -> None:
+    """Read a rejected request's body, up to a limit.
+
+    Answering while the client is still sending makes the server close the socket with unread
+    data, which reaches the client as a connection reset instead of the error response.
+    """
+
+    async def _read() -> None:
+        seen = 0
+        while seen < _MAX_DRAIN_BYTES:
+            message = await receive()
+            if message["type"] != "http.request":
+                return
+            seen += len(message.get("body", b""))
+            if not message.get("more_body", False):
+                return
+
+    try:
+        await asyncio.wait_for(_read(), timeout=_DRAIN_TIMEOUT_S)
+    except TimeoutError:
+        pass
+
+
 async def _send_json_error(
+    receive: Any,
     send: Any,
     status: int,
     message: str,
     extra_headers: list[tuple[bytes, bytes]] | None = None,
 ) -> None:
+    await _drain_body(receive)
     body = json.dumps({"error": message}).encode("utf-8")
     headers: list[tuple[bytes, bytes]] = [
         (b"content-type", b"application/json"),
@@ -73,12 +104,13 @@ class BearerAuthASGI:
             raw_host = headers.get(b"host", b"").decode("latin-1").strip().lower()
             host_only = raw_host.split(":", 1)[0]
             if host_only not in self._allowed_hosts:
-                await _send_json_error(send, 421, "invalid_host")
+                await _send_json_error(receive, send, 421, "invalid_host")
                 return
 
         auth = headers.get(b"authorization", b"").decode("latin-1").strip()
         if not auth.lower().startswith("bearer "):
             await _send_json_error(
+                receive,
                 send,
                 401,
                 "unauthorized",
@@ -89,6 +121,7 @@ class BearerAuthASGI:
         supplied = auth[7:].strip()
         if not hmac.compare_digest(supplied, self._token):
             await _send_json_error(
+                receive,
                 send,
                 401,
                 "unauthorized",
@@ -116,7 +149,7 @@ class HostGuardASGI:
             raw_host = headers.get(b"host", b"").decode("latin-1").strip().lower()
             host_only = raw_host.split(":", 1)[0]
             if host_only not in self._allowed_hosts:
-                await _send_json_error(send, 421, "invalid_host")
+                await _send_json_error(receive, send, 421, "invalid_host")
                 return
         await self._app(scope, receive, send)
 
@@ -136,9 +169,10 @@ class OAuthResourceGateASGI:
         self._resource_metadata_url = resource_metadata_url
         self._resource_server_url = resource_server_url.rstrip("/")
 
-    async def _unauth(self, send: Any) -> None:
+    async def _unauth(self, receive: Any, send: Any) -> None:
         challenge = f'Bearer resource_metadata="{self._resource_metadata_url}"'.encode("latin-1")
         await _send_json_error(
+            receive,
             send,
             401,
             "unauthorized",
@@ -153,26 +187,26 @@ class OAuthResourceGateASGI:
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
         auth = headers.get(b"authorization", b"").decode("latin-1").strip()
         if not auth.lower().startswith("bearer "):
-            await self._unauth(send)
+            await self._unauth(receive, send)
             return
 
         token_str = auth[7:].strip()
         tok = await self._provider.load_access_token(token_str)
         if tok is None:
-            await self._unauth(send)
+            await self._unauth(receive, send)
             return
         if tok.expires_at is not None and int(time.time()) >= tok.expires_at:
-            await self._unauth(send)
+            await self._unauth(receive, send)
             return
         if tok.resource and tok.resource.rstrip("/") != self._resource_server_url:
-            await self._unauth(send)
+            await self._unauth(receive, send)
             return
 
         await self._app(scope, receive, send)
 
 
 def default_clients_path() -> Path:
-    """Default on-disk path for persisted OAuth client registrations (no tokens)."""
+    """Default on-disk path for persisted OAuth client registrations; logins are saved beside it."""
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
     return base / "wincua" / "oauth_clients.json"
 
@@ -215,6 +249,9 @@ def build_oauth_http_app(
         stateless_http=stateless,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
+
+    # The default of 30 minutes makes Gemini's next call fail after a short break.
+    mcp_server.session_manager.session_idle_timeout = _SESSION_IDLE_TIMEOUT_S
 
     meta_url = str(build_resource_metadata_url(resource_url))
     protected_routes = create_protected_resource_routes(
